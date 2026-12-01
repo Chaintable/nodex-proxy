@@ -10,14 +10,14 @@ This document describes the runtime architecture of nodex-proxy as implemented i
 - Select healthy upstream nodes by chain, block context, node role, method route, and load-balancing strategy.
 - Keep node membership, weights, method routing, mirrors, heights, and version overrides dynamic through etcd.
 - Expose operational signals through Prometheus metrics and structured logs.
-- Keep the process simple to deploy: one RPC/admin listener and one metrics listener.
+- Keep the process simple to deploy: a client-facing RPC listener, a loopback-only admin listener, and a metrics listener.
 
 ## Runtime Topology
 
 ```mermaid
 flowchart LR
     Client["JSON-RPC clients"] -->|"POST /:chainId"| Hertz["Hertz server :8663"]
-    Admin["Operators"] -->|"management API :8663"| Hertz
+    Admin["Operators"] -->|"kubectl port-forward"| AdminSrv["admin server 127.0.0.1:8665"]
 
     Hertz --> Pre["Pre-processors"]
     Pre --> LB["LoadBalancer"]
@@ -29,20 +29,20 @@ flowchart LR
 
     Etcd["etcd"] --> Discover["Discovery watcher"]
     Discover -->|"node, height, gateway, mirror, version channels"| LB
-    Admin -->|"mutate etcd"| Etcd
+    AdminSrv -->|"mutate etcd"| Etcd
 
     Pre --> Registry["Prometheus registry"]
     Post --> Registry
     Registry --> Metrics["metrics server :8664"]
 ```
 
-The same Hertz listener serves both public JSON-RPC requests and management endpoints. The metrics endpoint is served by a separate HTTP server on `metric_listen`.
+The client-facing Hertz listener on `listen` serves only `/status` and JSON-RPC. Management endpoints and pprof are served by a second Hertz server on `admin_listen` (default `127.0.0.1:8665`), and Prometheus metrics by a separate HTTP server on `metric_listen`.
 
 ## Main Components
 
 | Component | Code | Responsibility |
 |-----------|------|----------------|
-| Process entrypoint | `cmd/proxy/main.go` | Load config, initialize etcd discovery, construct the load balancer, register management and JSON-RPC routes, start RPC/admin and metrics servers. |
+| Process entrypoint | `cmd/proxy/main.go` | Load config, initialize etcd discovery, construct the load balancer, register management and JSON-RPC routes, start the RPC, admin, and metrics servers. |
 | Config loader | `config/config.go`, `types/config.go` | Load top-level launch config and nested `proxy_config`, then fill proxy defaults. |
 | etcd discovery | `discovery/etcd/discovery.go` | Load initial etcd state, watch dynamic updates, and publish typed events into channels. |
 | Load balancer | `lb/lb.go` | Own request orchestration, preprocessing, node selection, upstream proxying, retry behavior, and postprocessing. |
@@ -58,6 +58,7 @@ The binary expects a top-level launch config:
 ```yaml
 listen: "8663"
 metric_listen: "8664"
+admin_listen: "127.0.0.1:8665"
 etcd_endpoints:
   - "http://127.0.0.1:2379"
 log_level: "info"
@@ -66,14 +67,15 @@ proxy_config:
   connection_pool_size: 2000
 ```
 
-`listen` and `metric_listen` belong to the process wrapper. Runtime proxy behavior belongs under `proxy_config`.
+`listen`, `metric_listen`, and `admin_listen` belong to the process wrapper. Runtime proxy behavior belongs under `proxy_config`.
 
 Important boundaries:
 
-- `-listen` overrides only the RPC/admin listen port. The server binds as `0.0.0.0:<listen>`.
+- `-listen` overrides only the RPC listen port. The server binds as `0.0.0.0:<listen>`.
 - `metric_listen` controls the Prometheus endpoint port.
+- `admin_listen` is the `host:port` of the management API and pprof. It defaults to `127.0.0.1:8665`; a non-loopback value logs a warning at startup because these endpoints have no authentication.
 - `proxy_config` is loaded once at startup. Node, height, gateway, mirror, and version data are updated dynamically through etcd.
-- Management endpoints share the RPC/admin listener. Put this listener behind a trusted network boundary or an external auth layer when exposed outside an internal environment.
+- Management endpoints and pprof are not served on the RPC listener. Reach the admin listener from inside the pod's network namespace, e.g. `kubectl port-forward pod/<pod> 8665:8665`.
 
 ## Request Lifecycle
 
@@ -152,7 +154,7 @@ Node values contain:
 
 ## Control Plane
 
-Management endpoints are registered on the same Hertz server as JSON-RPC traffic. The most important groups are:
+Management endpoints are registered on the admin server (`admin_listen`), not on the JSON-RPC listener. The most important groups are:
 
 | Endpoint group | Purpose |
 |----------------|---------|
@@ -164,8 +166,9 @@ Management endpoints are registered on the same Hertz server as JSON-RPC traffic
 | `/:chainId/addMirror`, `/:chainId/deleteMirror`, `/:chainId/deleteAllMirrors` | Persist mirror targets through etcd. |
 | `/:chainId/addLocalMirror`, `/:chainId/deleteLocalMirror`, `/:chainId/deleteAllLocalMirrors` | Change in-memory mirror targets only. |
 | `/:chainId/writers/*` | Manage writer leader state. |
+| `/debug/pprof/*` | Go runtime profiles. |
 
-Because these endpoints can mutate routing state, they should be exposed only through trusted operations paths.
+These endpoints mutate routing state and have no authentication, so `admin_listen` binds loopback by default. Endpoints that persist to etcd reach every instance, so port-forwarding to any pod is enough; the `Local` endpoints and pprof only affect the pod you are connected to.
 
 ## Observability
 
@@ -210,9 +213,9 @@ clients
       -> upstream state/archive/native blockchain nodes
 
 operators
-  -> trusted admin path
-    -> nodex-proxy management endpoints :8663
-    -> etcd
+  -> kubectl port-forward pod/<pod> 8665:8665
+    -> nodex-proxy admin listener 127.0.0.1:8665 (management API, pprof)
+      -> etcd
 
 prometheus
   -> nodex-proxy :8664/metrics

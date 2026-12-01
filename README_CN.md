@@ -110,6 +110,9 @@ docker run -p 8663:8663 -p 8664:8664 nodex-proxy:latest -config /path/to/config.
 |------|------|
 | `8663` | RPC 服务（可通过 `-listen` 配置） |
 | `8664` | Prometheus 指标端点 |
+| `127.0.0.1:8665` | 管理 API 和 pprof（`admin_listen`，默认只监听本地回环） |
+
+管理 API（节点、权重、方法路由、writer、mirror 等接口）和 `/debug/pprof/` 没有认证，只在 `admin_listen` 上提供，不会出现在 RPC 端口。在 Kubernetes 中通过 `kubectl port-forward pod/<pod> 8665:8665` 访问。
 
 ## 配置
 
@@ -120,6 +123,7 @@ docker run -p 8663:8663 -p 8664:8664 nodex-proxy:latest -config /path/to/config.
 ```yaml
 listen: "8663"
 metric_listen: "8664"
+admin_listen: "127.0.0.1:8665"  # 管理 API + pprof，无认证，保持在本地回环
 etcd_endpoints:
   - "http://127.0.0.1:2379"
 log_level: "info"

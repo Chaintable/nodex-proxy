@@ -39,6 +39,7 @@ The launch configuration is passed via CLI flags or the outer YAML wrapper:
 ```yaml
 listen: "8663"                 # RPC server listen port
 metric_listen: "8664"          # Prometheus metrics port
+admin_listen: "127.0.0.1:8665" # Management API and pprof (no auth, loopback only)
 etcd_endpoints:                # etcd cluster endpoints
   - "http://etcd1:2379"
   - "http://etcd2:2379"
@@ -288,6 +289,7 @@ data:
   config.yaml: |
     listen: "8663"
     metric_listen: "8664"
+    admin_listen: "127.0.0.1:8665"
     etcd_endpoints:
       - "http://etcd-0.etcd-headless:2379"
       - "http://etcd-1.etcd-headless:2379"
@@ -399,6 +401,19 @@ spec:
     app: nodex-proxy
 ```
 
+#### Management API access
+
+The management API and pprof listen on `admin_listen` (default `127.0.0.1:8665`) inside the pod. Do not add this port to the container `ports` or to the Service. Reach it with `kubectl port-forward` to a pod (not `svc/`, since the port is not part of the Service):
+
+```bash
+kubectl -n default port-forward pod/<pod> 8665:8665
+curl http://127.0.0.1:8665/getChains
+```
+
+Endpoints that persist to etcd (`addNode`, `setWeight`, `addMirror`, `writers/switchLeader`, ...) reach every instance through etcd. `addLocalNode`, `addLocalMirror`, and pprof only affect the pod you forwarded to.
+
+Port-forwarding needs the `pods/portforward` permission (`create`, plus `get` for WebSocket-based kubectl). It can be granted temporarily and limited to a single pod with `resourceNames`.
+
 #### HorizontalPodAutoscaler
 
 ```yaml
@@ -443,7 +458,8 @@ kubectl apply -f hpa.yaml
 | Port | Protocol | Description | Configuration Key |
 |------|----------|-------------|-------------------|
 | 8663 | TCP | JSON-RPC server (main) | `listen` or `-listen` flag |
-| 8664 | TCP | Prometheus metrics (`/metrics`) and pprof (`/debug/pprof/`) | `metric_listen` |
+| 8664 | TCP | Prometheus metrics (`/metrics`) | `metric_listen` |
+| 8665 | TCP | Management API and pprof (`/debug/pprof/`); binds `127.0.0.1` by default, reach it with `kubectl port-forward` | `admin_listen` |
 
 ## Monitoring
 

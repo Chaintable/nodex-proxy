@@ -111,6 +111,9 @@ docker run -p 8663:8663 -p 8664:8664 nodex-proxy:latest -config /path/to/config.
 |------|-------------|
 | `8663` | RPC server (configurable via `-listen`) |
 | `8664` | Prometheus metrics endpoint |
+| `127.0.0.1:8665` | Management API and pprof (`admin_listen`, loopback only by default) |
+
+The management API (node, weight, method route, writer, and mirror endpoints) and `/debug/pprof/` have no authentication and are served only on `admin_listen`, never on the RPC port. In Kubernetes, reach them with `kubectl port-forward pod/<pod> 8665:8665`.
 
 ## Configuration
 
@@ -121,6 +124,7 @@ See [config/config.example.yaml](config/config.example.yaml) for a full example.
 ```yaml
 listen: "8663"
 metric_listen: "8664"
+admin_listen: "127.0.0.1:8665"  # management API + pprof, no auth: keep on loopback
 etcd_endpoints:
   - "http://127.0.0.1:2379"
 log_level: "info"

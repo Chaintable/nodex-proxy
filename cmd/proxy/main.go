@@ -20,6 +20,8 @@ import (
 	"github.com/Chaintable/nodex-proxy/usage"
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/app/server"
+	"github.com/cloudwego/hertz/pkg/common/adaptor"
+	"github.com/cloudwego/hertz/pkg/route"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.uber.org/zap"
@@ -89,6 +91,100 @@ func gracefulExitWait(proxyConfig *types.Config) time.Duration {
 	return time.Duration(maxUpstreamAttempts*perAttemptMS)*time.Millisecond + shutdownRequestBuffer
 }
 
+// newMetricsMux serves only /metrics: metric_listen has to stay reachable by
+// the Prometheus scraper, so debugging endpoints live on the admin listener.
+func newMetricsMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", promhttp.InstrumentMetricHandler(
+		prometheus.DefaultRegisterer, promhttp.HandlerFor(
+			prometheus.DefaultGatherer,
+			promhttp.HandlerOpts{MaxRequestsInFlight: 1024},
+		),
+	))
+	return mux
+}
+
+// newPprofHandler serves net/http/pprof from a private mux, so profiles are
+// reachable only where it is mounted: the admin listener.
+func newPprofHandler() app.HandlerFunc {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	return adaptor.HertzHandler(mux)
+}
+
+// registerRPCRoutes registers everything the client-facing listener serves:
+// the readiness probe and JSON-RPC. Management endpoints are deliberately not
+// here; see registerAdminRoutes.
+func registerRPCRoutes(r route.IRoutes, rpcHandler app.HandlerFunc) {
+	// Readiness: the process is serving once etcd discovery has been
+	// initialised, which main does before registering routes. Without this
+	// route the probe fell through to the RPC handler, which answers 200 even
+	// to an empty request.
+	r.GET("/status", func(_ context.Context, c *app.RequestContext) {
+		c.SetStatusCode(http.StatusOK)
+	})
+	r.Any("/:chainId", rpcHandler)
+}
+
+// registerAdminRoutes registers the management API and pprof. They have no
+// authentication of their own: they are served only on admin_listen, which
+// binds loopback by default and is reached with kubectl port-forward.
+func registerAdminRoutes(r route.IRoutes, handler *http_handler.Handler) {
+	// Weight management
+	r.GET("/getChains", handler.GetAllChainsIDs)
+	r.POST("/:chainId/setWeight", handler.SetWeight)
+	r.GET("/:chainId/getWeight", handler.GetWeight)
+	r.DELETE("/:chainId/deleteWeight", handler.DeleteWeight)
+
+	r.GET("/:chainId/getAllNodes", handler.GetAllNodes)
+	r.GET("/:chainId/debug_chooseOneNode", handler.ChooseOneNode)
+	r.POST("/:chainId/addNode", handler.AddNode)
+	r.DELETE("/:chainId/deleteNode/:nodeKey", handler.DeleteNode)
+	r.PUT("/:chainId/updateNode/:nodeKey", handler.UpdateNode)
+	r.POST("/:chainId/addLocalNode", handler.AddLocalNode)
+	r.DELETE("/:chainId/deleteLocalNode/:nodeKey", handler.DeleteLocalNode)
+
+	// Method route management
+	r.POST("/:chainId/addMethodRoute", handler.AddMethodRoute)
+	r.POST("/:chainId/removeMethodRoute", handler.RemoveMethodRoute)
+	r.DELETE("/:chainId/deleteMethodRoute/:method", handler.DeleteMethodRoute)
+	r.GET("/:chainId/getAllMethodRoutes", handler.GetMethodRoutes)
+	r.GET("/:chainId/getMethodRoute/:method", handler.GetMethodRoute)
+
+	// Writer management
+	r.GET("/:chainId/writers", handler.GetWriters)
+	r.POST("/:chainId/writers/switchLeader", handler.SwitchLeader)
+	r.GET("/:chainId/writers/leader", handler.GetLeaderStatus)
+
+	// Local mirror management (memory only)
+	r.POST("/:chainId/addLocalMirror", handler.AddLocalMirror)
+	r.DELETE("/:chainId/deleteLocalMirror", handler.DeleteLocalMirror)
+	r.DELETE("/:chainId/deleteAllLocalMirrors", handler.DeleteAllLocalMirrors)
+
+	// Persistent mirror management (etcd)
+	r.POST("/:chainId/addMirror", handler.AddMirror)
+	r.DELETE("/:chainId/deleteMirror", handler.DeleteMirror)
+	r.DELETE("/:chainId/deleteAllMirrors", handler.DeleteAllMirrors)
+
+	// Mirror queries (memory)
+	r.GET("/:chainId/getMirrors", handler.GetMirrors)
+	r.GET("/getAllMirrors", handler.GetAllMirrors)
+
+	r.Any("/debug/pprof/*path", newPprofHandler())
+}
+
+// newAdminServer serves the admin routes on ln. main binds ln itself so that
+// an unusable admin_listen fails startup rather than a background goroutine.
+func newAdminServer(ln net.Listener, handler *http_handler.Handler) *server.Hertz {
+	h := server.Default(server.WithListener(ln))
+	registerAdminRoutes(h, handler)
+	return h
+}
+
 func parseCmdlineAndLoadConfig() config.Config {
 	cmdlineConfig := config.Config{}
 
@@ -116,6 +212,15 @@ func main() {
 	// GOMAXPROCS follows the container CPU limit natively since Go 1.25.
 
 	log.Info("cmdlineAndLoadConfig: %", zap.Any("cmdlineAndLoadConfig", cmdlineAndLoadConfig))
+
+	adminOnLoopback, err := cmdlineAndLoadConfig.AdminListenLoopback()
+	if err != nil {
+		log.Fatal("invalid admin_listen", err)
+	}
+	if !adminOnLoopback {
+		log.Warn("admin_listen is not loopback: the unauthenticated management API and pprof are reachable from the network",
+			log.Any("admin_listen", cmdlineAndLoadConfig.AdminListen))
+	}
 
 	var usageCollector *usage.Collector
 	if cmdlineAndLoadConfig.Usage.Enabled() {
@@ -157,22 +262,8 @@ func main() {
 	go loadBalancer.BackgroundRefreshNode()
 
 	go func() {
-		router := http.NewServeMux()
-		// pprof lives on the internal metrics port, not on the RPC port that
-		// the load balancer exposes to clients.
-		router.HandleFunc("/debug/pprof/", pprof.Index)
-		router.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
-		router.HandleFunc("/debug/pprof/profile", pprof.Profile)
-		router.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
-		router.HandleFunc("/debug/pprof/trace", pprof.Trace)
-		router.Handle("/metrics", promhttp.InstrumentMetricHandler(
-			prometheus.DefaultRegisterer, promhttp.HandlerFor(
-				prometheus.DefaultGatherer,
-				promhttp.HandlerOpts{MaxRequestsInFlight: 1024},
-			),
-		))
 		mServer := http.Server{
-			Handler: router,
+			Handler: newMetricsMux(),
 		}
 		// 启动服务器
 		listener, err := net.Listen("tcp", fmt.Sprintf(":%s", cmdlineAndLoadConfig.MetricListen))
@@ -185,67 +276,35 @@ func main() {
 		}
 	}()
 
+	handler := http_handler.NewHandler(loadBalancer.NodeSelector, loadBalancer.GatewayStrategy, nodeRefresher.Client(), cmdlineAndLoadConfig.ProxyConfig.EtcdPrefix, nodeChannel, loadBalancer)
+	adminListener, err := net.Listen("tcp", cmdlineAndLoadConfig.AdminListen)
+	if err != nil {
+		log.Fatal("admin listen failed", err)
+	}
+	adminServer := newAdminServer(adminListener, handler)
+	go func() {
+		if err := adminServer.Run(); err != nil {
+			log.Error("admin server stopped", err)
+		}
+	}()
+	log.Info("admin API listening", log.Any("addr", adminListener.Addr().String()))
+
 	h := server.Default(
 		server.WithHostPorts(fmt.Sprintf("0.0.0.0:%s", cmdlineAndLoadConfig.Listen)),
 		server.WithExitWaitTime(gracefulExitWait(cmdlineAndLoadConfig.ProxyConfig)),
 	)
 
-	// Readiness: the process is serving once etcd discovery has been
-	// initialised above. Without this route the probe fell through to the
-	// RPC handler, which answers 200 even to an empty request.
-	h.GET("/status", func(_ context.Context, c *app.RequestContext) {
-		c.SetStatusCode(http.StatusOK)
-	})
-
-	handler := http_handler.NewHandler(loadBalancer.NodeSelector, loadBalancer.GatewayStrategy, nodeRefresher.Client(), cmdlineAndLoadConfig.ProxyConfig.EtcdPrefix, nodeChannel, loadBalancer)
-
-	// Add weight management endpoints
-	h.GET("/getChains", handler.GetAllChainsIDs)
-	h.POST("/:chainId/setWeight", handler.SetWeight)
-	h.GET("/:chainId/getWeight", handler.GetWeight)
-	h.DELETE("/:chainId/deleteWeight", handler.DeleteWeight)
-
-	h.GET("/:chainId/getAllNodes", handler.GetAllNodes)
-	h.GET("/:chainId/debug_chooseOneNode", handler.ChooseOneNode)
-	h.POST("/:chainId/addNode", handler.AddNode)
-	h.DELETE("/:chainId/deleteNode/:nodeKey", handler.DeleteNode)
-	h.PUT("/:chainId/updateNode/:nodeKey", handler.UpdateNode)
-	h.POST("/:chainId/addLocalNode", handler.AddLocalNode)
-	h.DELETE("/:chainId/deleteLocalNode/:nodeKey", handler.DeleteLocalNode)
-
-	// Add method route management endpoints
-	h.POST("/:chainId/addMethodRoute", handler.AddMethodRoute)
-	h.POST("/:chainId/removeMethodRoute", handler.RemoveMethodRoute)
-	h.DELETE("/:chainId/deleteMethodRoute/:method", handler.DeleteMethodRoute)
-	h.GET("/:chainId/getAllMethodRoutes", handler.GetMethodRoutes)
-	h.GET("/:chainId/getMethodRoute/:method", handler.GetMethodRoute)
-
-	// Add writer management endpoints
-	h.GET("/:chainId/writers", handler.GetWriters)
-	h.POST("/:chainId/writers/switchLeader", handler.SwitchLeader)
-	h.GET("/:chainId/writers/leader", handler.GetLeaderStatus)
-
-	// Local mirror management endpoints (memory only)
-	h.POST("/:chainId/addLocalMirror", handler.AddLocalMirror)
-	h.DELETE("/:chainId/deleteLocalMirror", handler.DeleteLocalMirror)
-	h.DELETE("/:chainId/deleteAllLocalMirrors", handler.DeleteAllLocalMirrors)
-
-	// Persistent mirror management endpoints (etcd)
-	h.POST("/:chainId/addMirror", handler.AddMirror)
-	h.DELETE("/:chainId/deleteMirror", handler.DeleteMirror)
-	h.DELETE("/:chainId/deleteAllMirrors", handler.DeleteAllMirrors)
-
-	// Mirror query endpoints (query from memory)
-	h.GET("/:chainId/getMirrors", handler.GetMirrors)
-	h.GET("/getAllMirrors", handler.GetAllMirrors)
-
 	var recorder usageRecorder
 	if usageCollector != nil {
 		recorder = usageCollector
 	}
-	h.Any("/:chainId", newRPCRequestHandler(loadBalancer, recorder))
+	registerRPCRoutes(h, newRPCRequestHandler(loadBalancer, recorder))
 
 	h.Spin()
+
+	if err := adminServer.Shutdown(context.Background()); err != nil {
+		log.Error("failed to shut down admin server", err)
+	}
 
 	if usageCollector != nil {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
