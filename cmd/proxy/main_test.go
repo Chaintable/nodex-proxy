@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Chaintable/nodex-proxy/http_handler"
+	"github.com/Chaintable/nodex-proxy/lib/log"
 	"github.com/Chaintable/nodex-proxy/types"
 	"github.com/Chaintable/nodex-proxy/usage"
 	"github.com/cloudwego/hertz/pkg/app"
@@ -21,6 +22,10 @@ import (
 	"github.com/cloudwego/hertz/pkg/route/param"
 	"github.com/stretchr/testify/require"
 )
+
+func init() {
+	log.InitLogger("error")
+}
 
 type fakeRPCRequestHandler struct {
 	chainID string
@@ -137,6 +142,8 @@ func TestGracefulExitWaitSaturatesOnOverflow(t *testing.T) {
 	require.Equal(t, maxExitWait, gracefulExitWait(cfg))
 }
 
+const testExitWait = 5 * time.Second
+
 func newTestAdminHandler() *http_handler.Handler {
 	return http_handler.NewHandler(nil, nil, nil, "", nil, nil)
 }
@@ -213,7 +220,7 @@ func TestMetricsListenerServesOnlyMetrics(t *testing.T) {
 func TestAdminServerServesPprofOnGivenListener(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	srv := newAdminServer(ln, newTestAdminHandler())
+	srv := newAdminServer(ln, newTestAdminHandler(), testExitWait)
 	runErr := make(chan error, 1)
 	go func() { runErr <- srv.Run() }()
 	t.Cleanup(func() {
@@ -320,7 +327,7 @@ func TestAdminDrainsAlongsideRPC(t *testing.T) {
 	rpc := server.Default(server.WithListener(rpcLn))
 	adminLn, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	admin := newAdminServer(adminLn, newTestAdminHandler())
+	admin := newAdminServer(adminLn, newTestAdminHandler(), testExitWait)
 	wait := drainAlongside(rpc, admin)
 	rpcStopped, adminStopped := start(rpc, rpcLn), start(admin, adminLn)
 
@@ -341,7 +348,7 @@ func TestAdminDrainsAlongsideRPC(t *testing.T) {
 func TestAdminDrainWaitShutsDownWhenRPCNeverDid(t *testing.T) {
 	adminLn, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	admin := newAdminServer(adminLn, newTestAdminHandler())
+	admin := newAdminServer(adminLn, newTestAdminHandler(), testExitWait)
 	wait := drainAlongside(server.Default(), admin)
 	stopped := make(chan error, 1)
 	go func() { stopped <- admin.Run() }()

@@ -1,6 +1,8 @@
 package config
 
 import (
+	"net"
+	"strconv"
 	"testing"
 	"time"
 
@@ -56,6 +58,17 @@ func TestValidateAdminListen(t *testing.T) {
 	require.ErrorContains(t, cfg.ValidateAdminListen(), "metric_listen")
 	cfg.AdminListen = "127.0.0.1:9665"
 	require.NoError(t, cfg.ValidateAdminListen())
+}
+
+func TestValidateAdminListenResolvesServiceNames(t *testing.T) {
+	port, err := net.LookupPort("tcp", "http")
+	if err != nil {
+		t.Skip("no services database:", err)
+	}
+	cfg := defaultConfig
+	cfg.MetricListen = "http"
+	cfg.AdminListen = net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	require.ErrorContains(t, cfg.ValidateAdminListen(), "metric_listen")
 }
 
 func TestUsageConfigDefaultsAndOverrides(t *testing.T) {

@@ -75,7 +75,9 @@ func (c Config) ValidateAdminListen() error {
 		return fmt.Errorf("admin_listen %q: port must be a number in 1-65535", c.AdminListen)
 	}
 	for _, other := range []struct{ key, port string }{{"listen", c.Listen}, {"metric_listen", c.MetricListen}} {
-		if m, err := strconv.Atoi(other.port); err == nil && m == n {
+		// listen and metric_listen are passed to net.Listen as-is, so they
+		// may be service names.
+		if m, err := net.LookupPort("tcp", other.port); err == nil && m == n {
 			return fmt.Errorf("admin_listen %q uses the same port as %s; set admin_listen to a free port", c.AdminListen, other.key)
 		}
 	}

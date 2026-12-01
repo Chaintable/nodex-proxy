@@ -202,8 +202,13 @@ func registerAdminRoutes(r route.IRoutes, handler *http_handler.Handler) {
 // an unusable admin_listen fails startup rather than a background goroutine.
 // Client disconnects cancel the request context, so an abandoned CPU profile
 // or trace stops instead of running out its duration and blocking the next.
-func newAdminServer(ln net.Listener, handler *http_handler.Handler) *server.Hertz {
-	h := server.Default(server.WithListener(ln), server.WithSenseClientDisconnection(true))
+// exitWait is the drain budget for in-flight requests such as etcd writes.
+func newAdminServer(ln net.Listener, handler *http_handler.Handler, exitWait time.Duration) *server.Hertz {
+	h := server.Default(
+		server.WithListener(ln),
+		server.WithSenseClientDisconnection(true),
+		server.WithExitWaitTime(exitWait),
+	)
 	registerAdminRoutes(h, handler)
 	return h
 }
@@ -212,6 +217,10 @@ func newAdminServer(ln net.Listener, handler *http_handler.Handler) *server.Hert
 // own, so the admin drain overlaps RPC draining instead of adding to it. The
 // returned wait blocks until the admin drain is done, starting it first if rpc
 // never ran its shutdown hooks (it exited on an error instead of a signal).
+//
+// Like Spin for the RPC server, hertz ignores a Shutdown that lands before the
+// server has finished starting. main exits as soon as wait returns, so an
+// admin server that starts that late cannot outlive the process.
 func drainAlongside(rpc, admin *server.Hertz) (wait func()) {
 	var once sync.Once
 	done := make(chan struct{})
@@ -220,7 +229,7 @@ func drainAlongside(rpc, admin *server.Hertz) (wait func()) {
 			go func() {
 				defer close(done)
 				if err := admin.Shutdown(context.Background()); err != nil {
-					log.Error("failed to shut down admin server", err)
+					log.Warn("admin server shutdown", log.Any("error", err.Error()))
 				}
 			}()
 		})
@@ -336,7 +345,10 @@ func main() {
 	}()
 
 	handler := http_handler.NewHandler(loadBalancer.NodeSelector, loadBalancer.GatewayStrategy, nodeRefresher.Client(), cmdlineAndLoadConfig.ProxyConfig.EtcdPrefix, nodeChannel, loadBalancer)
-	adminServer := newAdminServer(adminListener, handler)
+	// The RPC and admin listeners drain concurrently with the same budget, so
+	// admin requests keep the drain time they had on the shared listener.
+	exitWait := gracefulExitWait(cmdlineAndLoadConfig.ProxyConfig)
+	adminServer := newAdminServer(adminListener, handler, exitWait)
 	go func() {
 		if err := adminServer.Run(); err != nil {
 			log.Error("admin server stopped", err)
@@ -346,7 +358,7 @@ func main() {
 
 	h := server.Default(
 		server.WithHostPorts(fmt.Sprintf("0.0.0.0:%s", cmdlineAndLoadConfig.Listen)),
-		server.WithExitWaitTime(gracefulExitWait(cmdlineAndLoadConfig.ProxyConfig)),
+		server.WithExitWaitTime(exitWait),
 	)
 
 	var recorder usageRecorder
