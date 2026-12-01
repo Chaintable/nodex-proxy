@@ -203,11 +203,15 @@ func registerAdminRoutes(r route.IRoutes, handler *http_handler.Handler) {
 // Client disconnects cancel the request context, so an abandoned CPU profile
 // or trace stops instead of running out its duration and blocking the next.
 // exitWait is the drain budget for in-flight requests such as etcd writes.
+// Keep-alive is off: an idle kept-alive connection counts as active to netpoll
+// and would hold the drain for all of exitWait, and admin traffic is too light
+// to need connection reuse.
 func newAdminServer(ln net.Listener, handler *http_handler.Handler, exitWait time.Duration) *server.Hertz {
 	h := server.Default(
 		server.WithListener(ln),
 		server.WithSenseClientDisconnection(true),
 		server.WithExitWaitTime(exitWait),
+		server.WithKeepAlive(false),
 	)
 	registerAdminRoutes(h, handler)
 	return h

@@ -307,18 +307,49 @@ func TestListensOnLoopbackOnly(t *testing.T) {
 	}
 }
 
+// waitServing blocks until something answers HTTP on addr. The listener is
+// bound before Run, so the kernel completes TCP handshakes before hertz serves
+// and a successful dial alone does not mean a Shutdown would take effect.
+func waitServing(t *testing.T, addr string) {
+	t.Helper()
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: time.Second}
+	require.Eventually(t, func() bool {
+		resp, err := client.Get("http://" + addr + "/")
+		if err != nil {
+			return false
+		}
+		_ = resp.Body.Close()
+		return true
+	}, 5*time.Second, 20*time.Millisecond)
+}
+
+func TestAdminShutdownNotHeldByIdleKeepAliveClient(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	srv := newAdminServer(ln, newTestAdminHandler(), 30*time.Second)
+	runErr := make(chan error, 1)
+	go func() { runErr <- srv.Run() }()
+	waitServing(t, ln.Addr().String())
+
+	// A client that would keep its connection idle after the response.
+	transport := &http.Transport{}
+	defer transport.CloseIdleConnections()
+	resp, err := (&http.Client{Transport: transport}).Get("http://" + ln.Addr().String() + "/debug/pprof/cmdline")
+	require.NoError(t, err)
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+
+	start := time.Now()
+	require.NoError(t, srv.Shutdown(context.Background()))
+	require.NoError(t, <-runErr)
+	require.Less(t, time.Since(start), 10*time.Second, "an idle client must not hold the 30s drain budget")
+}
+
 func TestAdminDrainsAlongsideRPC(t *testing.T) {
 	start := func(srv *server.Hertz, ln net.Listener) <-chan error {
 		stopped := make(chan error, 1)
 		go func() { stopped <- srv.Run() }()
-		require.Eventually(t, func() bool {
-			conn, err := net.Dial("tcp", ln.Addr().String())
-			if err != nil {
-				return false
-			}
-			_ = conn.Close()
-			return true
-		}, 5*time.Second, 20*time.Millisecond)
+		waitServing(t, ln.Addr().String())
 		return stopped
 	}
 
@@ -352,14 +383,7 @@ func TestAdminDrainWaitShutsDownWhenRPCNeverDid(t *testing.T) {
 	wait := drainAlongside(server.Default(), admin)
 	stopped := make(chan error, 1)
 	go func() { stopped <- admin.Run() }()
-	require.Eventually(t, func() bool {
-		conn, err := net.Dial("tcp", adminLn.Addr().String())
-		if err != nil {
-			return false
-		}
-		_ = conn.Close()
-		return true
-	}, 5*time.Second, 20*time.Millisecond)
+	waitServing(t, adminLn.Addr().String())
 
 	wait()
 	select {
