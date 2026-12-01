@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/pprof"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Chaintable/nodex-proxy/config"
@@ -130,10 +131,9 @@ func newPprofHandler() app.HandlerFunc {
 	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
 	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
 	return adaptor.HertzHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if f, ok := w.(http.Flusher); ok {
-			w = flushWriter{ResponseWriter: w, flusher: f}
-		}
-		mux.ServeHTTP(w, r)
+		// The adaptor's writer is an http.Flusher. Assert it rather than fall
+		// back, so a hertz change fails loudly instead of re-buffering traces.
+		mux.ServeHTTP(flushWriter{ResponseWriter: w, flusher: w.(http.Flusher)}, r)
 	}))
 }
 
@@ -206,6 +206,30 @@ func newAdminServer(ln net.Listener, handler *http_handler.Handler) *server.Hert
 	h := server.Default(server.WithListener(ln), server.WithSenseClientDisconnection(true))
 	registerAdminRoutes(h, handler)
 	return h
+}
+
+// drainAlongside starts admin's graceful shutdown as soon as rpc begins its
+// own, so the admin drain overlaps RPC draining instead of adding to it. The
+// returned wait blocks until the admin drain is done, starting it first if rpc
+// never ran its shutdown hooks (it exited on an error instead of a signal).
+func drainAlongside(rpc, admin *server.Hertz) (wait func()) {
+	var once sync.Once
+	done := make(chan struct{})
+	start := func() {
+		once.Do(func() {
+			go func() {
+				defer close(done)
+				if err := admin.Shutdown(context.Background()); err != nil {
+					log.Error("failed to shut down admin server", err)
+				}
+			}()
+		})
+	}
+	rpc.OnShutdown = append(rpc.OnShutdown, func(context.Context) { start() })
+	return func() {
+		start()
+		<-done
+	}
 }
 
 // listensOnLoopbackOnly judges the address ln actually bound, so a host name
@@ -330,6 +354,7 @@ func main() {
 		recorder = usageCollector
 	}
 	registerRPCRoutes(h, newRPCRequestHandler(loadBalancer, recorder))
+	waitAdminDrained := drainAlongside(h, adminServer)
 
 	h.Spin()
 
@@ -341,9 +366,5 @@ func main() {
 		shutdownCancel()
 	}
 
-	// After the usage flush, so an in-flight profile on the admin listener
-	// cannot push the flush past the termination deadline.
-	if err := adminServer.Shutdown(context.Background()); err != nil {
-		log.Error("failed to shut down admin server", err)
-	}
+	waitAdminDrained()
 }

@@ -45,6 +45,17 @@ func TestValidateAdminListen(t *testing.T) {
 	for _, addr := range []string{"8665", "127.0.0.1:", "127.0.0.1:0", "127.0.0.1:http", "127.0.0.1:70000", ""} {
 		require.Error(t, Config{AdminListen: addr}.ValidateAdminListen(), addr)
 	}
+
+	// A deployment already serving on 8665 gets a clear error instead of the
+	// RPC or metrics listener failing with "address already in use".
+	cfg := defaultConfig
+	cfg.Listen = "8665"
+	require.ErrorContains(t, cfg.ValidateAdminListen(), "listen")
+	cfg = defaultConfig
+	cfg.MetricListen = "8665"
+	require.ErrorContains(t, cfg.ValidateAdminListen(), "metric_listen")
+	cfg.AdminListen = "127.0.0.1:9665"
+	require.NoError(t, cfg.ValidateAdminListen())
 }
 
 func TestUsageConfigDefaultsAndOverrides(t *testing.T) {

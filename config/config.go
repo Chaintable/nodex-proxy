@@ -62,15 +62,22 @@ func (c UsageConfig) Validate() error {
 }
 
 // ValidateAdminListen checks that AdminListen is host:port with an explicit
-// numeric port. Whether it is loopback-only is judged from the address the
-// listener actually binds, not from the configured name.
+// numeric port that listen and metric_listen do not also use; it must run
+// after command-line overrides. Whether the listener is loopback-only is
+// judged from the address it actually binds, not from the configured name.
 func (c Config) ValidateAdminListen() error {
 	_, port, err := net.SplitHostPort(c.AdminListen)
 	if err != nil {
 		return fmt.Errorf("admin_listen %q must be host:port, e.g. 127.0.0.1:8665: %w", c.AdminListen, err)
 	}
-	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
 		return fmt.Errorf("admin_listen %q: port must be a number in 1-65535", c.AdminListen)
+	}
+	for _, other := range []struct{ key, port string }{{"listen", c.Listen}, {"metric_listen", c.MetricListen}} {
+		if m, err := strconv.Atoi(other.port); err == nil && m == n {
+			return fmt.Errorf("admin_listen %q uses the same port as %s; set admin_listen to a free port", c.AdminListen, other.key)
+		}
 	}
 	return nil
 }

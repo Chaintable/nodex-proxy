@@ -14,6 +14,7 @@ import (
 	"github.com/Chaintable/nodex-proxy/types"
 	"github.com/Chaintable/nodex-proxy/usage"
 	"github.com/cloudwego/hertz/pkg/app"
+	"github.com/cloudwego/hertz/pkg/app/server"
 	hconfig "github.com/cloudwego/hertz/pkg/common/config"
 	"github.com/cloudwego/hertz/pkg/common/ut"
 	"github.com/cloudwego/hertz/pkg/route"
@@ -296,5 +297,68 @@ func TestListensOnLoopbackOnly(t *testing.T) {
 		require.NoError(t, err, addr)
 		require.Equal(t, want, listensOnLoopbackOnly(ln), addr)
 		require.NoError(t, ln.Close())
+	}
+}
+
+func TestAdminDrainsAlongsideRPC(t *testing.T) {
+	start := func(srv *server.Hertz, ln net.Listener) <-chan error {
+		stopped := make(chan error, 1)
+		go func() { stopped <- srv.Run() }()
+		require.Eventually(t, func() bool {
+			conn, err := net.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				return false
+			}
+			_ = conn.Close()
+			return true
+		}, 5*time.Second, 20*time.Millisecond)
+		return stopped
+	}
+
+	rpcLn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	rpc := server.Default(server.WithListener(rpcLn))
+	adminLn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	admin := newAdminServer(adminLn, newTestAdminHandler())
+	wait := drainAlongside(rpc, admin)
+	rpcStopped, adminStopped := start(rpc, rpcLn), start(admin, adminLn)
+
+	// Shutting down RPC (what Spin does on SIGTERM) also drains admin,
+	// without anyone calling wait.
+	require.NoError(t, rpc.Shutdown(context.Background()))
+	for name, stopped := range map[string]<-chan error{"rpc": rpcStopped, "admin": adminStopped} {
+		select {
+		case err := <-stopped:
+			require.NoError(t, err, name)
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s server did not stop", name)
+		}
+	}
+	wait()
+}
+
+func TestAdminDrainWaitShutsDownWhenRPCNeverDid(t *testing.T) {
+	adminLn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	admin := newAdminServer(adminLn, newTestAdminHandler())
+	wait := drainAlongside(server.Default(), admin)
+	stopped := make(chan error, 1)
+	go func() { stopped <- admin.Run() }()
+	require.Eventually(t, func() bool {
+		conn, err := net.Dial("tcp", adminLn.Addr().String())
+		if err != nil {
+			return false
+		}
+		_ = conn.Close()
+		return true
+	}, 5*time.Second, 20*time.Millisecond)
+
+	wait()
+	select {
+	case err := <-stopped:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("admin server did not stop")
 	}
 }
