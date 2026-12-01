@@ -33,39 +33,17 @@ func TestAdminListenDefaultsToLoopback(t *testing.T) {
 	cfg := defaultConfig
 	require.NoError(t, yaml.Unmarshal([]byte("listen: \"8080\"\n"), &cfg))
 	require.Equal(t, "127.0.0.1:8665", cfg.AdminListen)
-	loopback, err := cfg.AdminListenLoopback()
-	require.NoError(t, err)
-	require.True(t, loopback)
+	require.NoError(t, cfg.ValidateAdminListen())
 }
 
-func TestAdminListenLoopback(t *testing.T) {
-	tests := []struct {
-		addr     string
-		loopback bool
-		wantErr  bool
-	}{
-		{addr: "127.0.0.1:8665", loopback: true},
-		{addr: "localhost:8665", loopback: true},
-		{addr: "[::1]:8665", loopback: true},
-		{addr: "0.0.0.0:8665"},
-		{addr: ":8665"},
-		{addr: "10.0.0.5:8665"},
-		{addr: "8665", wantErr: true},
-		{addr: "127.0.0.1:", wantErr: true},
-		{addr: "127.0.0.1:0", wantErr: true},
-		{addr: "127.0.0.1:http", wantErr: true},
-		{addr: "", wantErr: true},
+func TestValidateAdminListen(t *testing.T) {
+	for _, addr := range []string{"127.0.0.1:8665", "localhost:8665", "[::1]:8665", "0.0.0.0:8665", ":8665"} {
+		require.NoError(t, Config{AdminListen: addr}.ValidateAdminListen(), addr)
 	}
-	for _, tt := range tests {
-		t.Run(tt.addr, func(t *testing.T) {
-			loopback, err := Config{AdminListen: tt.addr}.AdminListenLoopback()
-			if tt.wantErr {
-				require.Error(t, err)
-				return
-			}
-			require.NoError(t, err)
-			require.Equal(t, tt.loopback, loopback)
-		})
+	// A bare port, an empty or zero port (random), or a service name are
+	// rejected rather than silently binding something unexpected.
+	for _, addr := range []string{"8665", "127.0.0.1:", "127.0.0.1:0", "127.0.0.1:http", "127.0.0.1:70000", ""} {
+		require.Error(t, Config{AdminListen: addr}.ValidateAdminListen(), addr)
 	}
 }
 

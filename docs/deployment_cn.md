@@ -409,7 +409,7 @@ curl http://127.0.0.1:8665/getChains
 
 写入 etcd 的接口（`addNode`、`setWeight`、`addMirror`、`writers/switchLeader` 等）会通过 etcd 同步到所有实例；`addLocalNode`、`addLocalMirror` 和 pprof 只作用于当前 port-forward 的 pod。
 
-port-forward 需要 `pods/portforward` 权限（`create`；基于 WebSocket 的 kubectl 还需要 `get`），可以临时授予，并通过 `resourceNames` 限定到单个 pod。
+port-forward 需要 `pods` 的 `get` 权限（kubectl 会先读取 pod）和 `pods/portforward` 的 `create` 权限（基于 WebSocket 的 kubectl 还需要 `pods/portforward` 的 `get`）。这些权限都可以临时授予，并通过 `resourceNames` 限定到单个 pod。
 
 #### HorizontalPodAutoscaler
 

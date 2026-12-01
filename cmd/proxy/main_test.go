@@ -215,6 +215,15 @@ func TestAdminServerServesPprofOnGivenListener(t *testing.T) {
 	srv := newAdminServer(ln, newTestAdminHandler())
 	runErr := make(chan error, 1)
 	go func() { runErr <- srv.Run() }()
+	t.Cleanup(func() {
+		require.NoError(t, srv.Shutdown(context.Background()))
+		select {
+		case err := <-runErr:
+			require.NoError(t, err)
+		case <-time.After(10 * time.Second):
+			t.Fatal("admin server did not stop after Shutdown")
+		}
+	})
 
 	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
 	base := "http://" + ln.Addr().String()
@@ -232,21 +241,60 @@ func TestAdminServerServesPprofOnGivenListener(t *testing.T) {
 		return err == nil && code == http.StatusOK
 	}, 5*time.Second, 20*time.Millisecond)
 
-	for path, want := range map[string]string{
-		"/debug/pprof/":                  "Types of profiles available",
-		"/debug/pprof/goroutine?debug=1": "goroutine profile",
-	} {
-		code, body, err := get(path)
-		require.NoError(t, err, path)
-		require.Equal(t, http.StatusOK, code, path)
-		require.Contains(t, body, want, path)
-	}
+	t.Run("index and named profiles", func(t *testing.T) {
+		for path, want := range map[string]string{
+			"/debug/pprof/":                  "Types of profiles available",
+			"/debug/pprof/goroutine?debug=1": "goroutine profile",
+		} {
+			code, body, err := get(path)
+			require.NoError(t, err, path)
+			require.Equal(t, http.StatusOK, code, path)
+			require.Contains(t, body, want, path)
+		}
+	})
 
-	require.NoError(t, srv.Shutdown(context.Background()))
-	select {
-	case err := <-runErr:
+	t.Run("trace streams while it is collected", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel() // disconnecting also stops the trace on the server
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/debug/pprof/trace?seconds=10", nil)
 		require.NoError(t, err)
-	case <-time.After(10 * time.Second):
-		t.Fatal("admin server did not stop after Shutdown")
+		start := time.Now()
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		_, err = io.ReadFull(resp.Body, make([]byte, 1))
+		require.NoError(t, err)
+		require.Less(t, time.Since(start), 5*time.Second, "trace data must arrive before collection ends")
+	})
+
+	t.Run("client disconnect stops a CPU profile", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/debug/pprof/profile?seconds=30", nil)
+		require.NoError(t, err)
+		_, err = client.Do(req)
+		require.Error(t, err)
+
+		// If the disconnect did not reach the handler, the abandoned profile
+		// would hold the CPU profiler for 30s and every new one would get 500.
+		require.Eventually(t, func() bool {
+			code, _, err := get("/debug/pprof/profile?seconds=1")
+			return err == nil && code == http.StatusOK
+		}, 8*time.Second, 100*time.Millisecond)
+	})
+}
+
+func TestListensOnLoopbackOnly(t *testing.T) {
+	// Judged by the bound address: "localhost" counts because it resolved to
+	// loopback, and an unspecified address does not.
+	for addr, want := range map[string]bool{
+		"127.0.0.1:0": true,
+		"localhost:0": true,
+		"0.0.0.0:0":   false,
+	} {
+		ln, err := net.Listen("tcp", addr)
+		require.NoError(t, err, addr)
+		require.Equal(t, want, listensOnLoopbackOnly(ln), addr)
+		require.NoError(t, ln.Close())
 	}
 }

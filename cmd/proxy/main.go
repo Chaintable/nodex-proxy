@@ -104,6 +104,22 @@ func newMetricsMux() *http.ServeMux {
 	return mux
 }
 
+// flushWriter flushes after every write. The hertz adaptor otherwise holds the
+// whole response until the handler returns, so a trace would pile up in memory
+// instead of streaming to the client as it does under net/http.
+type flushWriter struct {
+	http.ResponseWriter
+	flusher http.Flusher
+}
+
+func (w flushWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	if err == nil {
+		w.flusher.Flush()
+	}
+	return n, err
+}
+
 // newPprofHandler serves net/http/pprof from a private mux, so profiles are
 // reachable only where it is mounted: the admin listener.
 func newPprofHandler() app.HandlerFunc {
@@ -113,7 +129,12 @@ func newPprofHandler() app.HandlerFunc {
 	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
 	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
 	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
-	return adaptor.HertzHandler(mux)
+	return adaptor.HertzHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if f, ok := w.(http.Flusher); ok {
+			w = flushWriter{ResponseWriter: w, flusher: f}
+		}
+		mux.ServeHTTP(w, r)
+	}))
 }
 
 // registerRPCRoutes registers everything the client-facing listener serves:
@@ -179,10 +200,20 @@ func registerAdminRoutes(r route.IRoutes, handler *http_handler.Handler) {
 
 // newAdminServer serves the admin routes on ln. main binds ln itself so that
 // an unusable admin_listen fails startup rather than a background goroutine.
+// Client disconnects cancel the request context, so an abandoned CPU profile
+// or trace stops instead of running out its duration and blocking the next.
 func newAdminServer(ln net.Listener, handler *http_handler.Handler) *server.Hertz {
-	h := server.Default(server.WithListener(ln))
+	h := server.Default(server.WithListener(ln), server.WithSenseClientDisconnection(true))
 	registerAdminRoutes(h, handler)
 	return h
+}
+
+// listensOnLoopbackOnly judges the address ln actually bound, so a host name
+// that resolves elsewhere or an unspecified address (0.0.0.0, ::) counts as
+// reachable from the network.
+func listensOnLoopbackOnly(ln net.Listener) bool {
+	addr, ok := ln.Addr().(*net.TCPAddr)
+	return ok && addr.IP.IsLoopback()
 }
 
 func parseCmdlineAndLoadConfig() config.Config {
@@ -213,13 +244,17 @@ func main() {
 
 	log.Info("cmdlineAndLoadConfig: %", zap.Any("cmdlineAndLoadConfig", cmdlineAndLoadConfig))
 
-	adminOnLoopback, err := cmdlineAndLoadConfig.AdminListenLoopback()
-	if err != nil {
+	if err := cmdlineAndLoadConfig.ValidateAdminListen(); err != nil {
 		log.Fatal("invalid admin_listen", err)
 	}
-	if !adminOnLoopback {
-		log.Warn("admin_listen is not loopback: the unauthenticated management API and pprof are reachable from the network",
-			log.Any("admin_listen", cmdlineAndLoadConfig.AdminListen))
+	adminListener, err := net.Listen("tcp", cmdlineAndLoadConfig.AdminListen)
+	if err != nil {
+		log.Fatal("admin listen failed", err)
+	}
+	if !listensOnLoopbackOnly(adminListener) {
+		log.Warn("admin listener is not loopback-only: the unauthenticated management API and pprof are reachable from the network",
+			log.Any("admin_listen", cmdlineAndLoadConfig.AdminListen),
+			log.Any("bound", adminListener.Addr().String()))
 	}
 
 	var usageCollector *usage.Collector
@@ -277,10 +312,6 @@ func main() {
 	}()
 
 	handler := http_handler.NewHandler(loadBalancer.NodeSelector, loadBalancer.GatewayStrategy, nodeRefresher.Client(), cmdlineAndLoadConfig.ProxyConfig.EtcdPrefix, nodeChannel, loadBalancer)
-	adminListener, err := net.Listen("tcp", cmdlineAndLoadConfig.AdminListen)
-	if err != nil {
-		log.Fatal("admin listen failed", err)
-	}
 	adminServer := newAdminServer(adminListener, handler)
 	go func() {
 		if err := adminServer.Run(); err != nil {
@@ -302,15 +333,17 @@ func main() {
 
 	h.Spin()
 
-	if err := adminServer.Shutdown(context.Background()); err != nil {
-		log.Error("failed to shut down admin server", err)
-	}
-
 	if usageCollector != nil {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		if err := usageCollector.Close(shutdownCtx); err != nil {
 			log.Error("failed to flush usage records during shutdown", err)
 		}
 		shutdownCancel()
+	}
+
+	// After the usage flush, so an in-flight profile on the admin listener
+	// cannot push the flush past the termination deadline.
+	if err := adminServer.Shutdown(context.Background()); err != nil {
+		log.Error("failed to shut down admin server", err)
 	}
 }

@@ -412,7 +412,7 @@ curl http://127.0.0.1:8665/getChains
 
 Endpoints that persist to etcd (`addNode`, `setWeight`, `addMirror`, `writers/switchLeader`, ...) reach every instance through etcd. `addLocalNode`, `addLocalMirror`, and pprof only affect the pod you forwarded to.
 
-Port-forwarding needs the `pods/portforward` permission (`create`, plus `get` for WebSocket-based kubectl). It can be granted temporarily and limited to a single pod with `resourceNames`.
+Port-forwarding needs `get` on `pods` (kubectl reads the pod first) and `create` on `pods/portforward` (plus `get` on `pods/portforward` for WebSocket-based kubectl). Both can be granted temporarily and limited to a single pod with `resourceNames`.
 
 #### HorizontalPodAutoscaler
 

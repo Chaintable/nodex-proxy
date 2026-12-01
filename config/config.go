@@ -61,21 +61,18 @@ func (c UsageConfig) Validate() error {
 	return nil
 }
 
-// AdminListenLoopback validates AdminListen and reports whether it binds
-// loopback only. An empty host (":8665") or 0.0.0.0 binds every interface.
-func (c Config) AdminListenLoopback() (bool, error) {
-	host, port, err := net.SplitHostPort(c.AdminListen)
+// ValidateAdminListen checks that AdminListen is host:port with an explicit
+// numeric port. Whether it is loopback-only is judged from the address the
+// listener actually binds, not from the configured name.
+func (c Config) ValidateAdminListen() error {
+	_, port, err := net.SplitHostPort(c.AdminListen)
 	if err != nil {
-		return false, fmt.Errorf("admin_listen %q must be host:port, e.g. 127.0.0.1:8665: %w", c.AdminListen, err)
+		return fmt.Errorf("admin_listen %q must be host:port, e.g. 127.0.0.1:8665: %w", c.AdminListen, err)
 	}
 	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
-		return false, fmt.Errorf("admin_listen %q: port must be a number in 1-65535", c.AdminListen)
+		return fmt.Errorf("admin_listen %q: port must be a number in 1-65535", c.AdminListen)
 	}
-	if host == "localhost" {
-		return true, nil
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback(), nil
+	return nil
 }
 
 func LoadConfig(configPath string) Config {
