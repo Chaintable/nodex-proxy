@@ -10,14 +10,14 @@
 - 按链、区块上下文、节点角色、方法路由和负载均衡策略选择健康上游节点。
 - 通过 etcd 动态维护节点、权重、方法路由、镜像目标、链高度和版本路由。
 - 通过 Prometheus 指标和结构化日志输出可观测信号。
-- 保持部署形态简单：一个 RPC/管理端口，一个 metrics 端口。
+- 保持部署形态简单：一个面向客户端的 RPC 端口、一个只监听本地回环的管理端口、一个 metrics 端口。
 
 ## 运行拓扑
 
 ```mermaid
 flowchart LR
     Client["JSON-RPC 客户端"] -->|"POST /:chainId"| Hertz["Hertz 服务 :8663"]
-    Admin["运维人员"] -->|"管理 API :8663"| Hertz
+    Admin["运维人员"] -->|"kubectl port-forward"| AdminSrv["管理服务 127.0.0.1:8665"]
 
     Hertz --> Pre["预处理器"]
     Pre --> LB["LoadBalancer"]
@@ -29,20 +29,20 @@ flowchart LR
 
     Etcd["etcd"] --> Discover["Discovery watcher"]
     Discover -->|"node, height, gateway, mirror, version channels"| LB
-    Admin -->|"写入 etcd"| Etcd
+    AdminSrv -->|"写入 etcd"| Etcd
 
     Pre --> Registry["Prometheus registry"]
     Post --> Registry
     Registry --> Metrics["metrics 服务 :8664"]
 ```
 
-同一个 Hertz listener 同时承载 JSON-RPC 请求和管理接口。Prometheus metrics 由单独的 HTTP server 暴露在 `metric_listen`。
+面向客户端的 Hertz listener（`listen`）只提供 `/status` 和 JSON-RPC。管理接口和 pprof 由第二个 Hertz server 提供，监听 `admin_listen`（默认 `127.0.0.1:8665`）；Prometheus metrics 由单独的 HTTP server 暴露在 `metric_listen`。
 
 ## 核心组件
 
 | 组件 | 代码位置 | 职责 |
 |------|----------|------|
-| 进程入口 | `cmd/proxy/main.go` | 加载配置，初始化 etcd discovery，构造 load balancer，注册管理接口和 JSON-RPC 路由，启动 RPC/管理服务和 metrics 服务。 |
+| 进程入口 | `cmd/proxy/main.go` | 加载配置，初始化 etcd discovery，构造 load balancer，注册管理接口和 JSON-RPC 路由，启动 RPC、管理和 metrics 服务。 |
 | 配置加载 | `config/config.go`, `types/config.go` | 读取顶层启动配置和嵌套的 `proxy_config`，再填充 proxy 默认值。 |
 | etcd discovery | `discovery/etcd/discovery.go` | 读取 etcd 初始状态，监听动态更新，并通过类型化 channel 推送事件。 |
 | LoadBalancer | `lb/lb.go` | 负责请求编排、预处理、节点选择、上游代理、重试逻辑和后处理。 |
@@ -58,6 +58,7 @@ flowchart LR
 ```yaml
 listen: "8663"
 metric_listen: "8664"
+admin_listen: "127.0.0.1:8665"
 etcd_endpoints:
   - "http://127.0.0.1:2379"
 log_level: "info"
@@ -66,14 +67,15 @@ proxy_config:
   connection_pool_size: 2000
 ```
 
-`listen` 和 `metric_listen` 属于进程外层配置。运行时代理行为放在 `proxy_config` 下。
+`listen`、`metric_listen` 和 `admin_listen` 属于进程外层配置。运行时代理行为放在 `proxy_config` 下。
 
 关键边界：
 
-- `-listen` 只覆盖 RPC/管理端口。服务绑定为 `0.0.0.0:<listen>`。
+- `-listen` 只覆盖 RPC 端口。服务绑定为 `0.0.0.0:<listen>`。
 - `metric_listen` 控制 Prometheus metrics 端口。
+- `admin_listen` 是管理接口和 pprof 的 `host:port`，默认 `127.0.0.1:8665`。这些接口没有认证，配置成非回环地址时启动会打印警告。
 - `proxy_config` 在启动时读取一次。节点、高度、gateway、mirror 和 version 数据通过 etcd 动态更新。
-- 管理接口与 JSON-RPC 共用 RPC/管理端口。如果该端口暴露到内部环境之外，需要放在可信网络或外部认证层之后。
+- 管理接口和 pprof 不在 RPC 端口上提供。需要从 pod 网络命名空间内访问管理端口，例如 `kubectl port-forward pod/<pod> 8665:8665`。
 
 ## 请求生命周期
 
@@ -152,7 +154,7 @@ discoverer 读取并监听配置的 prefix。以下 key 后缀会被解释成运
 
 ## 控制面
 
-管理接口注册在和 JSON-RPC 相同的 Hertz server 上，主要分组如下：
+管理接口注册在管理服务（`admin_listen`）上，不在 JSON-RPC 端口上。主要分组如下：
 
 | 接口组 | 作用 |
 |--------|------|
@@ -164,8 +166,9 @@ discoverer 读取并监听配置的 prefix。以下 key 后缀会被解释成运
 | `/:chainId/addMirror`, `/:chainId/deleteMirror`, `/:chainId/deleteAllMirrors` | 通过 etcd 持久化 mirror target。 |
 | `/:chainId/addLocalMirror`, `/:chainId/deleteLocalMirror`, `/:chainId/deleteAllLocalMirrors` | 只修改内存中的 mirror target。 |
 | `/:chainId/writers/*` | 管理 writer leader 状态。 |
+| `/debug/pprof/*` | Go runtime profile。 |
 
-这些接口可以修改路由状态，只应该暴露在可信运维路径上。
+这些接口可以修改路由状态且没有认证，因此 `admin_listen` 默认只监听本地回环。写入 etcd 的接口会同步到所有实例，port-forward 到任意一个 pod 即可；`Local` 系列接口和 pprof 只作用于当前连接的 pod。
 
 ## 可观测性
 
@@ -210,9 +213,9 @@ clients
       -> upstream state/archive/native blockchain nodes
 
 operators
-  -> trusted admin path
-    -> nodex-proxy management endpoints :8663
-    -> etcd
+  -> kubectl port-forward pod/<pod> 8665:8665
+    -> nodex-proxy admin listener 127.0.0.1:8665 (management API, pprof)
+      -> etcd
 
 prometheus
   -> nodex-proxy :8664/metrics

@@ -39,6 +39,7 @@ nodex-proxy 在启动时读取 YAML 配置文件。完整示例请参考 [config
 ```yaml
 listen: "8663"                 # RPC 服务器监听端口
 metric_listen: "8664"          # Prometheus 指标端口
+admin_listen: "127.0.0.1:8665" # 管理 API 和 pprof（无认证，只监听本地回环）
 etcd_endpoints:                # etcd 集群端点
   - "http://etcd1:2379"
   - "http://etcd2:2379"
@@ -285,6 +286,7 @@ data:
   config.yaml: |
     listen: "8663"
     metric_listen: "8664"
+    admin_listen: "127.0.0.1:8665"
     etcd_endpoints:
       - "http://etcd-0.etcd-headless:2379"
       - "http://etcd-1.etcd-headless:2379"
@@ -396,6 +398,19 @@ spec:
     app: nodex-proxy
 ```
 
+#### 访问管理 API
+
+管理 API 和 pprof 在 pod 内监听 `admin_listen`（默认 `127.0.0.1:8665`）。不要把这个端口加到容器 `ports` 或 Service 里。通过 `kubectl port-forward` 到具体 pod 访问（不能用 `svc/`，因为该端口不在 Service 中）：
+
+```bash
+kubectl -n default port-forward pod/<pod> 8665:8665
+curl http://127.0.0.1:8665/getChains
+```
+
+写入 etcd 的接口（`addNode`、`setWeight`、`addMirror`、`writers/switchLeader` 等）会通过 etcd 同步到所有实例；`addLocalNode`、`addLocalMirror` 和 pprof 只作用于当前 port-forward 的 pod。
+
+port-forward 需要 `pods` 的 `get` 权限（kubectl 会先读取 pod）和 `pods/portforward` 的 `create` 权限（基于 WebSocket 的 kubectl 还需要 `pods/portforward` 的 `get`）。这些权限都可以临时授予，并通过 `resourceNames` 限定到单个 pod。
+
 #### HorizontalPodAutoscaler
 
 ```yaml
@@ -440,7 +455,8 @@ kubectl apply -f hpa.yaml
 | 端口 | 协议 | 说明 | 配置项 |
 |------|------|------|--------|
 | 8663 | TCP | JSON-RPC 服务器（主端口） | `listen` 或 `-listen` 参数 |
-| 8664 | TCP | Prometheus 指标（`/metrics`）和 pprof（`/debug/pprof/`） | `metric_listen` |
+| 8664 | TCP | Prometheus 指标（`/metrics`） | `metric_listen` |
+| 8665 | TCP | 管理 API 和 pprof（`/debug/pprof/`）；默认绑定 `127.0.0.1`，通过 `kubectl port-forward` 访问 | `admin_listen` |
 
 ## 监控
 

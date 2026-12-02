@@ -1,11 +1,15 @@
 # Example configuration for nodex-proxy.
 #
 # The proxy binary expects top-level launch settings and a nested proxy_config
-# section. The main RPC and metrics listeners are configured by listen and
-# metric_listen.
+# section. listen is the client-facing JSON-RPC port, metric_listen serves
+# Prometheus /metrics, and admin_listen serves the management API and pprof.
 
 listen: "8663"
 metric_listen: "8664"
+# host:port of the management API and /debug/pprof. They have no
+# authentication, so keep this on loopback and reach it with
+# `kubectl port-forward pod/<pod> 8665:8665`.
+admin_listen: "127.0.0.1:8665"
 etcd_endpoints:
   - "http://127.0.0.1:2379"
 log_level: "info"  # debug, info, warn, error
