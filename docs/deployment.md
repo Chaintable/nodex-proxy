@@ -45,11 +45,12 @@ etcd_endpoints:                # etcd cluster endpoints
   - "http://etcd2:2379"
   - "http://etcd3:2379"
 log_level: "info"              # debug, info, warn, error
-usage:                         # optional usage reporting
+usage:                         # optional usage reporting (AWS MSK IAM over TLS)
   kafka_brokers:               # omit or leave empty to disable
-    - "kafka-1:9092"
+    - "b-1.example.kafka.ap-northeast-1.amazonaws.com:9098"
   kafka_topic: "leafage-usage"
   report_interval: 5s
+  # aws_region: "ap-northeast-1" # optional when AWS_REGION is set or MSK broker hostnames are used
 proxy_config:                  # proxy configuration (see config.example.yaml)
   ...
 ```

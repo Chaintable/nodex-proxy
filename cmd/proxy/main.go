@@ -300,10 +300,14 @@ func main() {
 			log.Fatal("invalid usage configuration", err)
 		}
 		usageTopic := strings.TrimSpace(cmdlineAndLoadConfig.Usage.KafkaTopic)
+		usageInitCtx, usageInitCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		usageProducer, err := usage.NewKafkaProducer(
+			usageInitCtx,
 			cmdlineAndLoadConfig.Usage.KafkaBrokers,
 			usageTopic,
+			cmdlineAndLoadConfig.Usage.AWSRegion,
 		)
+		usageInitCancel()
 		if err != nil {
 			log.Fatal("failed to initialize usage Kafka producer", err)
 		}
