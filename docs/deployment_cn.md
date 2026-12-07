@@ -45,11 +45,12 @@ etcd_endpoints:                # etcd 集群端点
   - "http://etcd2:2379"
   - "http://etcd3:2379"
 log_level: "info"              # debug, info, warn, error
-usage:                         # 可选的用量上报配置
+usage:                         # 可选的用量上报配置（固定走 AWS MSK IAM + TLS）
   kafka_brokers:               # 不配置或留空表示关闭
-    - "kafka-1:9092"
+    - "b-1.example.kafka.ap-northeast-1.amazonaws.com:9098"
   kafka_topic: "leafage-usage"
   report_interval: 5s
+  # aws_region: "ap-northeast-1" # 可选；已设置 AWS_REGION 或使用标准 MSK 域名时可省略
 proxy_config:                  # 代理配置（详见 config.example.yaml）
   ...
 ```

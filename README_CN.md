@@ -128,12 +128,13 @@ etcd_endpoints:
   - "http://127.0.0.1:2379"
 log_level: "info"
 
-# 可选；空列表表示关闭用量上报。
+# 可选；空列表表示关闭用量上报。连接固定使用 AWS MSK IAM（TLS）。
 usage:
   kafka_brokers:
-    - "kafka-1:9092"
+    - "b-1.example.kafka.ap-northeast-1.amazonaws.com:9098"
   kafka_topic: "leafage-usage"
   report_interval: 5s
+  # aws_region: "ap-northeast-1"  # 可选；已设置 AWS_REGION 或使用标准 MSK 域名时可省略
 
 proxy_config:
   default_rpc_timeout: 5000            # 毫秒

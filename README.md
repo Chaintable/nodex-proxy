@@ -129,12 +129,13 @@ etcd_endpoints:
   - "http://127.0.0.1:2379"
 log_level: "info"
 
-# Optional; an empty list disables usage reporting.
+# Optional; an empty list disables usage reporting. Connections use AWS MSK IAM over TLS.
 usage:
   kafka_brokers:
-    - "kafka-1:9092"
+    - "b-1.example.kafka.ap-northeast-1.amazonaws.com:9098"
   kafka_topic: "leafage-usage"
   report_interval: 5s
+  # aws_region: "ap-northeast-1"  # optional if AWS_REGION is set or broker hostnames are MSK endpoints
 
 proxy_config:
   default_rpc_timeout: 5000            # milliseconds

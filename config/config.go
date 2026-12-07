@@ -27,11 +27,13 @@ type Config struct {
 }
 
 // UsageConfig controls the optional process-wide usage collector. Usage
-// collection is disabled when KafkaBrokers is empty.
+// collection is disabled when KafkaBrokers is empty. Connections always use
+// AWS MSK IAM authentication over TLS.
 type UsageConfig struct {
 	KafkaBrokers   []string      `yaml:"kafka_brokers"`
 	KafkaTopic     string        `yaml:"kafka_topic"`
 	ReportInterval time.Duration `yaml:"report_interval"`
+	AWSRegion      string        `yaml:"aws_region"`
 }
 
 var defaultConfig = Config{

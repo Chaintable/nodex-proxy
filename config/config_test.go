@@ -76,23 +76,29 @@ func TestUsageConfigDefaultsAndOverrides(t *testing.T) {
 	require.NoError(t, yaml.Unmarshal([]byte(`
 usage:
   kafka_brokers:
-    - kafka-1:9092
-    - kafka-2:9092
+    - b-1.demo.kafka.ap-northeast-1.amazonaws.com:9098
+    - b-2.demo.kafka.ap-northeast-1.amazonaws.com:9098
 `), &cfg))
-	require.Equal(t, []string{"kafka-1:9092", "kafka-2:9092"}, cfg.Usage.KafkaBrokers)
+	require.Equal(t, []string{
+		"b-1.demo.kafka.ap-northeast-1.amazonaws.com:9098",
+		"b-2.demo.kafka.ap-northeast-1.amazonaws.com:9098",
+	}, cfg.Usage.KafkaBrokers)
 	require.Equal(t, "leafage-usage", cfg.Usage.KafkaTopic)
 	require.Equal(t, 5*time.Second, cfg.Usage.ReportInterval)
+	require.Empty(t, cfg.Usage.AWSRegion)
 
 	cfg = defaultConfig
 	require.NoError(t, yaml.Unmarshal([]byte(`
 usage:
   kafka_brokers:
-    - kafka-1:9092
+    - kafka-1:9098
   kafka_topic: custom-usage
   report_interval: 12s
+  aws_region: ap-northeast-1
 `), &cfg))
 	require.Equal(t, "custom-usage", cfg.Usage.KafkaTopic)
 	require.Equal(t, 12*time.Second, cfg.Usage.ReportInterval)
+	require.Equal(t, "ap-northeast-1", cfg.Usage.AWSRegion)
 	require.True(t, cfg.Usage.Enabled())
 	require.NoError(t, cfg.Usage.Validate())
 }
@@ -100,11 +106,11 @@ usage:
 func TestUsageConfigValidation(t *testing.T) {
 	require.NoError(t, (UsageConfig{}).Validate(), "disabled usage needs no Kafka settings")
 	require.Error(t, (UsageConfig{
-		KafkaBrokers:   []string{"kafka:9092"},
+		KafkaBrokers:   []string{"kafka:9098"},
 		ReportInterval: time.Second,
 	}).Validate())
 	require.Error(t, (UsageConfig{
-		KafkaBrokers: []string{"kafka:9092"},
+		KafkaBrokers: []string{"kafka:9098"},
 		KafkaTopic:   "topic",
 	}).Validate())
 }

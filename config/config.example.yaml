@@ -14,16 +14,18 @@ etcd_endpoints:
   - "http://127.0.0.1:2379"
 log_level: "info"  # debug, info, warn, error
 
-# Optional usage reporting. Leave kafka_brokers empty to disable it. When
-# enabled, leafage read duration is aggregated by client-id. It is flushed when
-# 10,000 aggregation keys accumulate or after report_interval.
+# Optional usage reporting over AWS MSK IAM (TLS). Leave kafka_brokers empty to
+# disable it. When enabled, leafage read duration is aggregated by client-id and
+# flushed when 10,000 aggregation keys accumulate or after report_interval.
+# aws_region is optional when AWS_REGION is set or MSK broker hostnames are used.
 usage:
   kafka_brokers: []
   # kafka_brokers:
-  #   - "kafka-1:9092"
-  #   - "kafka-2:9092"
+  #   - "b-1.example.kafka.ap-northeast-1.amazonaws.com:9098"
+  #   - "b-2.example.kafka.ap-northeast-1.amazonaws.com:9098"
   kafka_topic: "leafage-usage"
   report_interval: 5s
+  # aws_region: "ap-northeast-1"
 
 proxy_config:
   default_rpc_timeout: 5000  # in milliseconds
