@@ -11,6 +11,8 @@ on:
 env:
   REGISTRY: public.ecr.aws/b2h7a5c4/chaintable
   IMAGE_NAME: nodex-proxy
+  # Trusted only for main and v* tags.
+  AWS_ROLE_ARN: arn:aws:iam::294354037686:role/chaintable-nodex-proxy-ecr-public-publish
 
 jobs:
   build:
@@ -69,7 +71,7 @@ jobs:
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
         with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
           aws-region: us-east-1
 
       - name: Login to Public ECR
