@@ -23,6 +23,7 @@ type Config struct {
 	EtcdEndpoints []string      `yaml:"etcd_endpoints"`
 	ProxyConfig   *types.Config `yaml:"proxy_config"`
 	Usage         UsageConfig   `yaml:"usage"`
+	TLS           TLSConfig     `yaml:"tls"`
 	LogLevel      string        `yaml:"log_level"` // debug, info, warn, error
 }
 
@@ -34,6 +35,19 @@ type UsageConfig struct {
 	KafkaTopic     string        `yaml:"kafka_topic"`
 	ReportInterval time.Duration `yaml:"report_interval"`
 	AWSRegion      string        `yaml:"aws_region"`
+}
+
+// TLSConfig controls the optional HTTPS listener, which serves the same
+// routes as listen. It is disabled when Listen is empty.
+type TLSConfig struct {
+	// Listen is a port, like the top-level listen.
+	Listen   string `yaml:"listen"`
+	CertFile string `yaml:"cert_file"`
+	KeyFile  string `yaml:"key_file"`
+}
+
+func (c TLSConfig) Enabled() bool {
+	return c.Listen != ""
 }
 
 var defaultConfig = Config{

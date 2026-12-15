@@ -27,6 +27,7 @@ func TestExampleConfigLoads(t *testing.T) {
 	require.Equal(t, "leafage-usage", cfg.Usage.KafkaTopic)
 	require.Equal(t, 5*time.Second, cfg.Usage.ReportInterval)
 	require.Equal(t, "127.0.0.1:8665", cfg.AdminListen)
+	require.False(t, cfg.TLS.Enabled())
 }
 
 func TestAdminListenDefaultsToLoopback(t *testing.T) {
@@ -69,6 +70,22 @@ func TestValidateAdminListenResolvesServiceNames(t *testing.T) {
 	cfg.MetricListen = "http"
 	cfg.AdminListen = net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 	require.ErrorContains(t, cfg.ValidateAdminListen(), "metric_listen")
+}
+
+func TestTLSConfig(t *testing.T) {
+	// Without a tls block there is no HTTPS listener.
+	cfg := defaultConfig
+	require.NoError(t, yaml.Unmarshal([]byte("listen: \"8080\"\n"), &cfg))
+	require.False(t, cfg.TLS.Enabled())
+
+	require.NoError(t, yaml.Unmarshal([]byte(`
+tls:
+  listen: "8443"
+  cert_file: /etc/tls/tls.crt
+  key_file: /etc/tls/tls.key
+`), &cfg))
+	require.True(t, cfg.TLS.Enabled())
+	require.Equal(t, TLSConfig{Listen: "8443", CertFile: "/etc/tls/tls.crt", KeyFile: "/etc/tls/tls.key"}, cfg.TLS)
 }
 
 func TestUsageConfigDefaultsAndOverrides(t *testing.T) {

@@ -110,9 +110,12 @@ docker run -p 8663:8663 -p 8664:8664 nodex-proxy:latest -config /path/to/config.
 |------|------|
 | `8663` | RPC 服务（可通过 `-listen` 配置） |
 | `8664` | Prometheus 指标端点 |
+| `8443` | HTTPS 的 RPC 服务（`tls.listen`，默认关闭） |
 | `127.0.0.1:8665` | 管理 API 和 pprof（`admin_listen`，默认只监听本地回环） |
 
 管理 API（节点、权重、方法路由、writer、mirror 等接口）和 `/debug/pprof/` 没有认证，只在 `admin_listen` 上提供，不会出现在 RPC 端口。在 Kubernetes 中通过 `kubectl port-forward pod/<pod> 8665:8665` 访问。
+
+设置 `tls.listen` 后，会在第二个端口上用 HTTPS（TLS 1.3）提供 `/status` 和 JSON-RPC；`listen` 仍然提供明文 HTTP。证书和私钥从 `tls.cert_file`、`tls.key_file` 读取，每 5 分钟重新读取一次，证书续期后不需要重启。重新读取失败时继续使用上一份证书，并累加 `jrpcx_tls_cert_reload_errors_total`。不要求客户端提供证书；到节点的连接仍是明文 HTTP。
 
 ## 配置
 
@@ -127,6 +130,12 @@ admin_listen: "127.0.0.1:8665"  # 管理 API + pprof，无认证，保持在本�
 etcd_endpoints:
   - "http://127.0.0.1:2379"
 log_level: "info"
+
+# 可选的 HTTPS 端口，与 listen 并存；不配置则关闭。
+tls:
+  listen: "8443"
+  cert_file: "/etc/tls/tls.crt"
+  key_file: "/etc/tls/tls.key"
 
 # 可选；空列表表示关闭用量上报。连接固定使用 AWS MSK IAM（TLS）。
 usage:

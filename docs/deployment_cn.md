@@ -40,6 +40,10 @@ nodex-proxy 在启动时读取 YAML 配置文件。完整示例请参考 [config
 listen: "8663"                 # RPC 服务器监听端口
 metric_listen: "8664"          # Prometheus 指标端口
 admin_listen: "127.0.0.1:8665" # 管理 API 和 pprof（无认证，只监听本地回环）
+tls:                           # 可选的 HTTPS 端口，与 listen 并存
+  listen: "8443"               # 不配置 tls 则关闭
+  cert_file: "/etc/tls/tls.crt"
+  key_file: "/etc/tls/tls.key"
 etcd_endpoints:                # etcd 集群端点
   - "http://etcd1:2379"
   - "http://etcd2:2379"
@@ -54,6 +58,8 @@ usage:                         # 可选的用量上报配置（固定走 AWS MSK
 proxy_config:                  # 代理配置（详见 config.example.yaml）
   ...
 ```
+
+设置 `tls.listen` 后，会在第二个端口上用 HTTPS（TLS 1.3）提供 `/status` 和 JSON-RPC；`listen` 仍然提供明文 HTTP。证书和私钥从 `tls.cert_file`、`tls.key_file` 读取，每 5 分钟重新读取一次，证书续期后不需要重启。重新读取失败时继续使用上一份证书，并累加 `jrpcx_tls_cert_reload_errors_total`。不要求客户端提供证书；到节点的连接仍是明文 HTTP。在 Kubernetes 中把证书 Secret 挂载为卷：Secret 更新后文件随之更新，不需要重启 Pod。
 
 当 `usage.kafka_brokers` 非空时，RPC 请求耗时会在内存中按 `client-id` 聚合，
 `service` 固定为 `leafage`，`resource_type` 固定为 `read`。达到 10,000 个聚合键或
@@ -457,6 +463,7 @@ kubectl apply -f hpa.yaml
 |------|------|------|--------|
 | 8663 | TCP | JSON-RPC 服务器（主端口） | `listen` 或 `-listen` 参数 |
 | 8664 | TCP | Prometheus 指标（`/metrics`） | `metric_listen` |
+| 8443 | TCP | HTTPS 的 JSON-RPC 服务；不配置则不监听 | `tls.listen` |
 | 8665 | TCP | 管理 API 和 pprof（`/debug/pprof/`）；默认绑定 `127.0.0.1`，通过 `kubectl port-forward` 访问 | `admin_listen` |
 
 ## 监控
@@ -488,6 +495,7 @@ scrape_configs:
 | `jrpcx_rpc_batch_calls_finished` | Counter | 批量请求数 |
 | `jrpcx_rpc_batch_calls_time` | Histogram | 批量请求延迟 |
 | `jrpcx_rpc_http_status_code` | Counter | HTTP 状态码 |
+| `jrpcx_tls_cert_reload_errors_total` | Counter | HTTPS 证书重新读取失败次数（无标签） |
 
 通用标签：`host`、`target`、`chain_id`、`chain_version`。按方法统计的指标会增加 `method`；`jrpcx_rpc_calls_started` 还会增加 `sourcedapp`；失败指标会增加 `status_code`、`upstream_related` 和 `reason`。
 
