@@ -217,23 +217,24 @@ func newAdminServer(ln net.Listener, handler *http_handler.Handler, exitWait tim
 	return h
 }
 
-// drainAlongside starts admin's graceful shutdown as soon as rpc begins its
-// own, so the admin drain overlaps RPC draining instead of adding to it. The
-// returned wait blocks until the admin drain is done, starting it first if rpc
+// drainAlongside starts other's graceful shutdown as soon as rpc begins its
+// own, so other's drain overlaps RPC draining instead of adding to it. The
+// returned wait blocks until that drain is done, starting it first if rpc
 // never ran its shutdown hooks (it exited on an error instead of a signal).
+// main uses it for the admin server and the HTTPS server.
 //
 // Like Spin for the RPC server, hertz ignores a Shutdown that lands before the
-// server has finished starting. main exits as soon as wait returns, so an
-// admin server that starts that late cannot outlive the process.
-func drainAlongside(rpc, admin *server.Hertz) (wait func()) {
+// server has finished starting. main exits shortly after wait returns, so a
+// server that starts that late does not outlive the process.
+func drainAlongside(rpc, other *server.Hertz) (wait func()) {
 	var once sync.Once
 	done := make(chan struct{})
 	start := func() {
 		once.Do(func() {
 			go func() {
 				defer close(done)
-				if err := admin.Shutdown(context.Background()); err != nil {
-					log.Warn("admin server shutdown", log.Any("error", err.Error()))
+				if err := other.Shutdown(context.Background()); err != nil {
+					log.Warn("server shutdown", log.Any("addr", other.GetOptions().Addr), log.Any("error", err.Error()))
 				}
 			}()
 		})
@@ -373,10 +374,35 @@ func main() {
 	if usageCollector != nil {
 		recorder = usageCollector
 	}
-	registerRPCRoutes(h, newRPCRequestHandler(loadBalancer, recorder))
+	rpcHandler := newRPCRequestHandler(loadBalancer, recorder)
+	registerRPCRoutes(h, rpcHandler)
 	waitAdminDrained := drainAlongside(h, adminServer)
 
+	waitTLSDrained := func() {}
+	if tlsConfig := cmdlineAndLoadConfig.TLS; tlsConfig.Enabled() {
+		certs, err := newCertReloader(ctx, tlsConfig.CertFile, tlsConfig.KeyFile, certReloadInterval)
+		if err != nil {
+			log.Fatal("load tls certificate failed", err)
+		}
+		tlsListener, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%s", tlsConfig.Listen))
+		if err != nil {
+			log.Fatal("tls listen failed", err)
+		}
+		tlsServer := newTLSServer(tlsListener, certs, rpcHandler, exitWait)
+		go func() {
+			// Unlike the admin server, this one carries client traffic: a
+			// process that lost it must not keep looking healthy.
+			if err := tlsServer.Run(); err != nil {
+				log.Fatal("HTTPS server stopped", err)
+			}
+		}()
+		log.Info("HTTPS listening", log.Any("addr", tlsListener.Addr().String()))
+		waitTLSDrained = drainAlongside(h, tlsServer)
+	}
+
 	h.Spin()
+	// HTTPS requests record usage too, so they finish before the collector closes.
+	waitTLSDrained()
 
 	if usageCollector != nil {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)

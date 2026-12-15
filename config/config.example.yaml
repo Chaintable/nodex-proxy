@@ -14,6 +14,14 @@ etcd_endpoints:
   - "http://127.0.0.1:2379"
 log_level: "info"  # debug, info, warn, error
 
+# Optional HTTPS listener. It serves /status and JSON-RPC like listen does, on
+# its own port; listen keeps serving plain HTTP. The certificate files are read
+# again every 5 minutes, so a renewed certificate needs no restart.
+# tls:
+#   listen: "8443"
+#   cert_file: "/etc/tls/tls.crt"
+#   key_file: "/etc/tls/tls.key"
+
 # Optional usage reporting over AWS MSK IAM (TLS). Leave kafka_brokers empty to
 # disable it. When enabled, leafage read duration is aggregated by client-id and
 # flushed when 10,000 aggregation keys accumulate or after report_interval.

@@ -36,7 +36,7 @@ flowchart LR
     Registry --> Metrics["metrics server :8664"]
 ```
 
-The client-facing Hertz listener on `listen` serves only `/status` and JSON-RPC. Management endpoints and pprof are served by a second Hertz server on `admin_listen` (default `127.0.0.1:8665`), and Prometheus metrics by a separate HTTP server on `metric_listen`.
+The client-facing Hertz listener on `listen` serves only `/status` and JSON-RPC. Management endpoints and pprof are served by a second Hertz server on `admin_listen` (default `127.0.0.1:8665`), and Prometheus metrics by a separate HTTP server on `metric_listen`. When `tls.listen` is set, one more Hertz server serves the same `/status` and JSON-RPC routes over HTTPS.
 
 ## Main Components
 
@@ -73,6 +73,7 @@ Important boundaries:
 
 - `-listen` overrides only the RPC listen port. The server binds as `0.0.0.0:<listen>`.
 - `metric_listen` controls the Prometheus endpoint port.
+- `tls.listen` is the port of the optional HTTPS listener, bound as `0.0.0.0:<tls.listen>`; `listen` keeps serving plain HTTP. `tls.cert_file` and `tls.key_file` are read again every 5 minutes. TLS ends at this listener: clients are not asked for a certificate, and nodes are still reached over plain HTTP.
 - `admin_listen` is the `host:port` of the management API and pprof. It defaults to `127.0.0.1:8665`; a non-loopback value logs a warning at startup because these endpoints have no authentication.
 - `proxy_config` is loaded once at startup. Node, height, gateway, mirror, and version data are updated dynamically through etcd.
 - Management endpoints and pprof are not served on the RPC listener. Reach the admin listener from inside the pod's network namespace, e.g. `kubectl port-forward pod/<pod> 8665:8665`.

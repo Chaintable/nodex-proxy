@@ -82,7 +82,7 @@ For component boundaries, request lifecycle, dynamic configuration, and operatio
 ### Build
 
 ```bash
-go build -o node-proxy cmd/proxy/main.go
+go build -o node-proxy ./cmd/proxy
 ```
 
 ### Docker
@@ -111,9 +111,12 @@ docker run -p 8663:8663 -p 8664:8664 nodex-proxy:latest -config /path/to/config.
 |------|-------------|
 | `8663` | RPC server (configurable via `-listen`) |
 | `8664` | Prometheus metrics endpoint |
+| `8443` | RPC server over HTTPS (`tls.listen`, off by default) |
 | `127.0.0.1:8665` | Management API and pprof (`admin_listen`, loopback only by default) |
 
 The management API (node, weight, method route, writer, and mirror endpoints) and `/debug/pprof/` have no authentication and are served only on `admin_listen`, never on the RPC port. In Kubernetes, reach them with `kubectl port-forward pod/<pod> 8665:8665`.
+
+Set `tls.listen` to also serve `/status` and JSON-RPC over HTTPS (TLS 1.3) on a second port; `listen` keeps serving plain HTTP. The certificate and key are read from `tls.cert_file` and `tls.key_file`, and read again every 5 minutes, so a renewed certificate is served without a restart. A reload that fails keeps the previous certificate and increments `jrpcx_tls_cert_reload_errors_total`. Clients are not asked for a certificate, and connections to nodes stay plain HTTP.
 
 ## Configuration
 
@@ -128,6 +131,12 @@ admin_listen: "127.0.0.1:8665"  # management API + pprof, no auth: keep on loopb
 etcd_endpoints:
   - "http://127.0.0.1:2379"
 log_level: "info"
+
+# Optional HTTPS listener next to listen; omit to disable.
+tls:
+  listen: "8443"
+  cert_file: "/etc/tls/tls.crt"
+  key_file: "/etc/tls/tls.key"
 
 # Optional; an empty list disables usage reporting. Connections use AWS MSK IAM over TLS.
 usage:
@@ -232,6 +241,7 @@ Prometheus metrics are exposed at `http://<host>:8664/metrics`.
 | `jrpcx_rpc_batch_calls_finished` | Counter | Batch request count |
 | `jrpcx_rpc_batch_calls_time` | Histogram | Batch request latency |
 | `jrpcx_rpc_http_status_code` | Counter | HTTP status codes |
+| `jrpcx_tls_cert_reload_errors_total` | Counter | Failed reloads of the HTTPS certificate (no labels) |
 
 Common labels include `host`, `target`, `chain_id`, and `chain_version`. Method metrics add `method`; `jrpcx_rpc_calls_started` also adds `sourcedapp`; failures add `status_code`, `upstream_related`, and `reason`.
 

@@ -36,7 +36,7 @@ flowchart LR
     Registry --> Metrics["metrics 服务 :8664"]
 ```
 
-面向客户端的 Hertz listener（`listen`）只提供 `/status` 和 JSON-RPC。管理接口和 pprof 由第二个 Hertz server 提供，监听 `admin_listen`（默认 `127.0.0.1:8665`）；Prometheus metrics 由单独的 HTTP server 暴露在 `metric_listen`。
+面向客户端的 Hertz listener（`listen`）只提供 `/status` 和 JSON-RPC。管理接口和 pprof 由第二个 Hertz server 提供，监听 `admin_listen`（默认 `127.0.0.1:8665`）；Prometheus metrics 由单独的 HTTP server 暴露在 `metric_listen`。配置了 `tls.listen` 时，另有一个 Hertz server 用 HTTPS 提供同样的 `/status` 和 JSON-RPC。
 
 ## 核心组件
 
@@ -73,6 +73,7 @@ proxy_config:
 
 - `-listen` 只覆盖 RPC 端口。服务绑定为 `0.0.0.0:<listen>`。
 - `metric_listen` 控制 Prometheus metrics 端口。
+- `tls.listen` 是可选 HTTPS 端口，绑定为 `0.0.0.0:<tls.listen>`；`listen` 仍然提供明文 HTTP。`tls.cert_file` 和 `tls.key_file` 每 5 分钟重新读取一次。TLS 在这个端口终结：不要求客户端证书，到节点的连接仍是明文 HTTP。
 - `admin_listen` 是管理接口和 pprof 的 `host:port`，默认 `127.0.0.1:8665`。这些接口没有认证，配置成非回环地址时启动会打印警告。
 - `proxy_config` 在启动时读取一次。节点、高度、gateway、mirror 和 version 数据通过 etcd 动态更新。
 - 管理接口和 pprof 不在 RPC 端口上提供。需要从 pod 网络命名空间内访问管理端口，例如 `kubectl port-forward pod/<pod> 8665:8665`。

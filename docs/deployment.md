@@ -40,6 +40,10 @@ The launch configuration is passed via CLI flags or the outer YAML wrapper:
 listen: "8663"                 # RPC server listen port
 metric_listen: "8664"          # Prometheus metrics port
 admin_listen: "127.0.0.1:8665" # Management API and pprof (no auth, loopback only)
+tls:                           # optional HTTPS listener next to listen
+  listen: "8443"               # omit the tls block to disable
+  cert_file: "/etc/tls/tls.crt"
+  key_file: "/etc/tls/tls.key"
 etcd_endpoints:                # etcd cluster endpoints
   - "http://etcd1:2379"
   - "http://etcd2:2379"
@@ -54,6 +58,8 @@ usage:                         # optional usage reporting (AWS MSK IAM over TLS)
 proxy_config:                  # proxy configuration (see config.example.yaml)
   ...
 ```
+
+Set `tls.listen` to also serve `/status` and JSON-RPC over HTTPS (TLS 1.3) on a second port; `listen` keeps serving plain HTTP. The certificate and key are read from `tls.cert_file` and `tls.key_file`, and read again every 5 minutes, so a renewed certificate is served without a restart. A reload that fails keeps the previous certificate and increments `jrpcx_tls_cert_reload_errors_total`. Clients are not asked for a certificate, and connections to nodes stay plain HTTP. In Kubernetes, mount the certificate Secret as a volume: an updated Secret reaches the files without a pod restart.
 
 When `usage.kafka_brokers` is non-empty, RPC duration is aggregated in memory
 by `client-id` for service `leafage` and resource type `read`, then written to
@@ -82,7 +88,7 @@ crashes and Kafka failures may lose data. The topic must already exist.
 ```bash
 git clone https://github.com/Chaintable/nodex-proxy.git
 cd nodex-proxy
-go build -o node-proxy cmd/proxy/main.go
+go build -o node-proxy ./cmd/proxy
 ```
 
 #### Run
@@ -460,6 +466,7 @@ kubectl apply -f hpa.yaml
 |------|----------|-------------|-------------------|
 | 8663 | TCP | JSON-RPC server (main) | `listen` or `-listen` flag |
 | 8664 | TCP | Prometheus metrics (`/metrics`) | `metric_listen` |
+| 8443 | TCP | JSON-RPC server over HTTPS; off unless configured | `tls.listen` |
 | 8665 | TCP | Management API and pprof (`/debug/pprof/`); binds `127.0.0.1` by default, reach it with `kubectl port-forward` | `admin_listen` |
 
 ## Monitoring
@@ -491,6 +498,7 @@ For Kubernetes, the Deployment template includes Prometheus annotations for auto
 | `jrpcx_rpc_batch_calls_finished` | Counter | Batch request count |
 | `jrpcx_rpc_batch_calls_time` | Histogram | Batch request latency |
 | `jrpcx_rpc_http_status_code` | Counter | HTTP status codes |
+| `jrpcx_tls_cert_reload_errors_total` | Counter | Failed reloads of the HTTPS certificate (no labels) |
 
 Common labels: `host`, `target`, `chain_id`, `chain_version`. Method metrics add `method`; `jrpcx_rpc_calls_started` also adds `sourcedapp`; failures add `status_code`, `upstream_related`, and `reason`.
 
