@@ -224,8 +224,8 @@ func newAdminServer(ln net.Listener, handler *http_handler.Handler, exitWait tim
 // main uses it for the admin server and the HTTPS server.
 //
 // Like Spin for the RPC server, hertz ignores a Shutdown that lands before the
-// server has finished starting. main exits as soon as wait returns, so a
-// server that starts that late cannot outlive the process.
+// server has finished starting. main exits shortly after wait returns, so a
+// server that starts that late does not outlive the process.
 func drainAlongside(rpc, other *server.Hertz) (wait func()) {
 	var once sync.Once
 	done := make(chan struct{})
