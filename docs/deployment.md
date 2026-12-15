@@ -88,7 +88,7 @@ crashes and Kafka failures may lose data. The topic must already exist.
 ```bash
 git clone https://github.com/Chaintable/nodex-proxy.git
 cd nodex-proxy
-go build -o node-proxy cmd/proxy/main.go
+go build -o node-proxy ./cmd/proxy
 ```
 
 #### Run

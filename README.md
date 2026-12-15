@@ -82,7 +82,7 @@ For component boundaries, request lifecycle, dynamic configuration, and operatio
 ### Build
 
 ```bash
-go build -o node-proxy cmd/proxy/main.go
+go build -o node-proxy ./cmd/proxy
 ```
 
 ### Docker

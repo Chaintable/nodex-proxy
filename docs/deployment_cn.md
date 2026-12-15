@@ -85,7 +85,7 @@ Kafka 异常时允许丢失。Topic 需要提前创建。
 ```bash
 git clone https://github.com/Chaintable/nodex-proxy.git
 cd nodex-proxy
-go build -o node-proxy cmd/proxy/main.go
+go build -o node-proxy ./cmd/proxy
 ```
 
 #### 运行

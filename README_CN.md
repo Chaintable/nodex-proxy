@@ -81,7 +81,7 @@
 ### 构建
 
 ```bash
-go build -o node-proxy cmd/proxy/main.go
+go build -o node-proxy ./cmd/proxy
 ```
 
 ### Docker

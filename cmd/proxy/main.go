@@ -390,8 +390,10 @@ func main() {
 		}
 		tlsServer := newTLSServer(tlsListener, certs, rpcHandler, exitWait)
 		go func() {
+			// Unlike the admin server, this one carries client traffic: a
+			// process that lost it must not keep looking healthy.
 			if err := tlsServer.Run(); err != nil {
-				log.Error("HTTPS server stopped", err)
+				log.Fatal("HTTPS server stopped", err)
 			}
 		}()
 		log.Info("HTTPS listening", log.Any("addr", tlsListener.Addr().String()))
@@ -399,6 +401,8 @@ func main() {
 	}
 
 	h.Spin()
+	// HTTPS requests record usage too, so they finish before the collector closes.
+	waitTLSDrained()
 
 	if usageCollector != nil {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -409,5 +413,4 @@ func main() {
 	}
 
 	waitAdminDrained()
-	waitTLSDrained()
 }

@@ -4,7 +4,7 @@ WORKDIR /app
 
 COPY . .
 
-RUN go build -o node-proxy cmd/proxy/main.go
+RUN go build -o node-proxy ./cmd/proxy
 
 FROM ubuntu:24.04
 
