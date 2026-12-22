@@ -3,6 +3,7 @@ package lb
 import (
 	"bytes"
 	"context"
+	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -130,50 +131,70 @@ func (lb *LoadBalancer) BackgroundRefreshNode() {
 
 			switch changeType {
 			case etcd.EVENT_PUT:
-				// Each discovery event bumps the node's generation; the
-				// health check below only publishes its result if no newer
-				// PUT/DELETE arrived while it ran.
-				gen := lb.nodeGens.Bump(nodeId)
 				if tempNode.StateType != lbnode.StateAvailable && lb.nodeInPool(nodeId) {
 					// A downgrade takes traffic away, so apply it now: an
 					// offline node never passes the health check, and waiting
 					// on it kept the old available state serving traffic.
+					_, _, cleanupCheck := lb.nodeGens.BumpWithContext(lb.ctx, nodeId)
+					cleanupCheck()
 					lb.applyNodeState(chainId, role, tempNode)
 					continue
 				}
+				// Coalesce identical PUTs while an equivalent check is already
+				// queued or running so periodic discovery heartbeats cannot
+				// reset a node's probeSem queue position; changed specs and
+				// DELETEs still bump the generation and cancel immediately.
+				gen, checkCtx, cleanupCheck, coalesced := lb.nodeGens.BumpOrCoalesceWithContext(lb.ctx, nodeId, tempNode)
+				if coalesced {
+					continue
+				}
 				// Perform health check in background goroutine
-				go func(nodeId nodeIdentity, chainId string, role discovery.NodeType, node *discovery.TargetNode, gen uint64) {
-					log.Info("performing health check for new node",
-						log.Any("node_key", node.NodeKey),
-						log.Any("address", fmt.Sprintf("%s:%d", node.Address, node.Port)),
-						log.Any("chain_id", chainId))
-
-					targetNode, err := lb.healthChecker.CheckNodeHealth(lb.ctx, node)
-					if err != nil {
-						log.Error("node health check failed, node will not be added",
-							err,
+				go func(checkCtx context.Context, cleanup func(), nodeId nodeIdentity, chainId string, role discovery.NodeType, node *discovery.TargetNode, gen uint64) {
+					defer cleanup()
+					for {
+						log.Info("performing health check for new node",
 							log.Any("node_key", node.NodeKey),
 							log.Any("address", fmt.Sprintf("%s:%d", node.Address, node.Port)),
 							log.Any("chain_id", chainId))
-						return
-					}
 
-					added := lb.nodeGens.ApplyIfCurrent(nodeId, gen, func() {
-						_ = lb.NodeSelector.UpsertNode(lb.ctx, chainId, role, targetNode)
-					})
-					if !added {
-						log.Info("discarding stale health check result, node was updated or removed during check",
+						targetNode, err := lb.healthChecker.CheckNodeHealth(checkCtx, node)
+						if err != nil {
+							if lb.nodeGens.DiscardOrRetryIfCurrent(nodeId, gen) {
+								continue
+							}
+							if errors.Is(err, context.Canceled) {
+								log.Info("node health check canceled",
+									log.Any("node_key", node.NodeKey),
+									log.Any("address", fmt.Sprintf("%s:%d", node.Address, node.Port)),
+									log.Any("chain_id", chainId))
+								return
+							}
+							log.Error("node health check failed, node will not be added",
+								err,
+								log.Any("node_key", node.NodeKey),
+								log.Any("address", fmt.Sprintf("%s:%d", node.Address, node.Port)),
+								log.Any("chain_id", chainId))
+							return
+						}
+
+						added := lb.nodeGens.ApplyIfCurrent(nodeId, gen, func() {
+							_ = lb.NodeSelector.UpsertNode(lb.ctx, chainId, role, targetNode)
+						})
+						if !added {
+							log.Info("discarding stale health check result, node was updated or removed during check",
+								log.Any("node_key", node.NodeKey),
+								log.Any("address", targetNode.Addr()),
+								log.Any("chain_id", chainId))
+							return
+						}
+
+						log.Info("node health check passed, added to pool",
 							log.Any("node_key", node.NodeKey),
 							log.Any("address", targetNode.Addr()),
 							log.Any("chain_id", chainId))
 						return
 					}
-
-					log.Info("node health check passed, added to pool",
-						log.Any("node_key", node.NodeKey),
-						log.Any("address", targetNode.Addr()),
-						log.Any("chain_id", chainId))
-				}(nodeId, chainId, role, tempNode, gen)
+				}(checkCtx, cleanupCheck, nodeId, chainId, role, tempNode, gen)
 
 			case etcd.EVENT_DELETE:
 				log.Info("removing node from pool",
@@ -210,15 +231,20 @@ func (lb *LoadBalancer) BackgroundRefreshNode() {
 
 		case mirror := <-lb.mirrorChannel:
 			if mirror.Deleted {
-				lb.MirrorMap.DeleteMirrorTarget(mirror.ChainId, mirror.AddrKey)
-				lb.MirrorLimiter.RemoveLimit(mirror.ChainId, mirror.URL())
+				mirrorURL := ""
+				if mirror.Address != "" && mirror.Port > 0 {
+					mirrorURL = mirror.URL()
+				}
+				jsonrpc.RemoveMirrorTarget(lb.MirrorMap, lb.MirrorLimiter, mirror.ChainId, mirror.AddrKey, mirrorURL)
 				log.Info("mirror target deleted",
 					log.Any("chainId", mirror.ChainId),
 					log.Any("addrKey", mirror.AddrKey))
 			} else {
-				lb.MirrorMap.AddMirrorTarget(mirror.ChainId, mirror.AddrKey, mirror)
-				if mirror.RateLimit != nil && *mirror.RateLimit > 0 {
-					lb.MirrorLimiter.UpdateLimit(mirror.ChainId, mirror.URL(), *mirror.RateLimit)
+				if !jsonrpc.UpsertMirrorTarget(lb.MirrorMap, lb.MirrorLimiter, mirror.ChainId, mirror.AddrKey, mirror) {
+					log.Warn("ignoring invalid mirror target",
+						log.Any("chainId", mirror.ChainId),
+						log.Any("addrKey", mirror.AddrKey))
+					continue
 				}
 				log.Info("mirror target added",
 					log.Any("chainId", mirror.ChainId),
@@ -345,14 +371,29 @@ func ParseBaseChainID(chainID string) (int64, bool) {
 func (lb *LoadBalancer) ServeHTTP(ctx context.Context, c *app.RequestContext, chainID string) {
 	requestContext := lb.generateRequestContext(ctx, &c.Request)
 	if requestContext.Error != nil {
-		object, _ := ejrpc.BadRequest(requestContext.Error)
+		if len(requestContext.BatchResponseBody) > 0 {
+			c.JSON(consts.StatusOK, requestContext.BatchResponseBody)
+			return
+		}
+		object := requestContext.ResponseBody
+		if object == nil {
+			object, _ = ejrpc.BadRequest(requestContext.Error)
+		}
 		requestContext.WriteError(c, consts.StatusOK, object)
 		return
 	}
 
+	partialPlan, _ := requestContext.PartialBatch.(*partialBatchPlan)
+
 	baseChainID, chainUUID, rawChainID := splitChainIdentifier(chainID)
 	if baseChainID == "" {
-		object, _ := ejrpc.BadRequest(errors.New("invalid chain id"))
+		object, retErr := ejrpc.BadRequest(errors.New("invalid chain id"))
+		requestContext.Error = retErr
+		requestContext.ResponseBody = object
+		if partialPlan != nil {
+			writePartialBatchFailure(c, requestContext, partialPlan, consts.StatusOK, object.Error, 0)
+			return
+		}
 		requestContext.WriteError(c, consts.StatusOK, object)
 		return
 	}
@@ -378,7 +419,19 @@ func (lb *LoadBalancer) ServeHTTP(ctx context.Context, c *app.RequestContext, ch
 	defer lb.postProcessorsHertz.Call(c, requestContext)
 	// If response is already set by pre-processors, return directly
 	if len(c.Response.Body()) != 0 {
+		if partialPlan != nil {
+			callErr := partialBatchCallError(requestContext, "request rejected")
+			writePartialBatchFailure(c, requestContext, partialPlan, c.Response.StatusCode(), callErr, 0)
+		}
 		return
+	}
+
+	// For partially valid batches, rewrite the outbound request after
+	// pre-processors (so method-denied checks and mirroring ran first) and ask
+	// upstream for identity encoding so we can splice the JSON array.
+	if partialPlan != nil {
+		c.Request.Header.Set("Accept-Encoding", "identity")
+		c.Request.SetBody(partialPlan.validBatchPayload)
 	}
 
 	// Mark as upstream related request
@@ -407,6 +460,27 @@ func (lb *LoadBalancer) ServeHTTP(ctx context.Context, c *app.RequestContext, ch
 		requestContext.Archive = true
 	}
 
+	currentRetryCode := 0
+	activeCallCount := 0
+	if partialPlan != nil {
+		activeCallCount = partialPlan.validCallCount
+	}
+
+	evaluateAttempt := func(targetErrCode, sentCalls int) (merged []byte, codes rpcErrorCodes, mergedOK bool) {
+		body := c.Response.Body()
+		if partialPlan == nil {
+			return nil, lb.parseRPCErrorCodes(body, requestContext), false
+		}
+		if requestContext.Error != nil {
+			return nil, nil, false
+		}
+		status := c.Response.StatusCode()
+		if status != 0 && status != consts.StatusOK && !(sentCalls == 0 && status == consts.StatusNoContent) {
+			return nil, nil, false
+		}
+		return mergePartialBatchResponse(partialPlan, body, c.Response.Header.Get("Content-Encoding"), targetErrCode, sentCalls)
+	}
+
 	// First attempt with state node
 	lb.attemptRequest(ctx, c, requestContext, targetNode)
 	responseBody := c.Response.Body()
@@ -414,11 +488,21 @@ func (lb *LoadBalancer) ServeHTTP(ctx context.Context, c *app.RequestContext, ch
 		log.Debug("Response status code", log.Any("status_code", c.Response.StatusCode()), log.Any("response_body_size", len(responseBody)))
 	}
 
-	responseErrorCodes := lb.parseRPCErrorCodes(responseBody, requestContext)
+	partialMerged, responseErrorCodes, partialMergedOK := evaluateAttempt(currentRetryCode, activeCallCount)
 
 	// Check if response contains error code -39006
 	if lb.shouldRetryWithArchive(requestContext, responseErrorCodes) {
 		log.Info("Received error code -39006(StateBlockNotFound), retrying with archive node")
+
+		currentRetryCode = types.StateBlockNotFound
+		if partialPlan != nil {
+			retryPayload, retryCalls := buildPartialBatchRetryPayload(partialPlan, types.StateBlockNotFound)
+			if retryCalls > 0 {
+				activeCallCount = retryCalls
+				c.Request.Header.Set("Accept-Encoding", "identity")
+				c.Request.SetBody(retryPayload)
+			}
+		}
 
 		// Reset response body for retry
 		resetResponse(c, requestContext)
@@ -428,42 +512,85 @@ func (lb *LoadBalancer) ServeHTTP(ctx context.Context, c *app.RequestContext, ch
 
 		targetNode, err := lb.chooseTargetNode(requestContext, "")
 		if err != nil {
-			writeNoBackend(c, requestContext, err, "no backends available")
+			writeNoBackendForRetry(c, requestContext, err, "no backends available", currentRetryCode)
 			return
 		}
 		if log.DebugEnabled() {
 			log.Debug("Selected archive target node", log.Any("node", targetNode.Addr()), log.Any("chain_id", requestContext.ChainId))
 		}
 		lb.attemptRequest(ctx, c, requestContext, targetNode)
-		responseErrorCodes = lb.parseRPCErrorCodes(c.Response.Body(), requestContext)
+		partialMerged, responseErrorCodes, partialMergedOK = evaluateAttempt(currentRetryCode, activeCallCount)
 		lb.rememberArchiveHash(c, requestContext, responseErrorCodes)
 	}
 
 	// Retry to nativeNodes when CosmosPrecompile
 	if lb.shouldRetryWithNative(requestContext, responseErrorCodes) {
 		log.Info("Received error code -39008(CosmosPrecompile), retrying with native node")
+
+		currentRetryCode = types.CosmosPrecompile
+		if partialPlan != nil {
+			retryPayload, retryCalls := buildPartialBatchRetryPayload(partialPlan, types.CosmosPrecompile)
+			if retryCalls > 0 {
+				activeCallCount = retryCalls
+				c.Request.Header.Set("Accept-Encoding", "identity")
+				c.Request.SetBody(retryPayload)
+			}
+		}
+
 		resetResponse(c, requestContext)
 		requestContext.Native = true
 
 		targetNode, err := lb.chooseTargetNode(requestContext, "native")
 		if err != nil {
-			writeNoBackend(c, requestContext, err, "no native backends available")
+			writeNoBackendForRetry(c, requestContext, err, "no native backends available", currentRetryCode)
 			return
 		}
 		if log.DebugEnabled() {
 			log.Debug("Selected native target node", log.Any("node", targetNode.Addr()), log.Any("chain_id", requestContext.ChainId))
 		}
 		lb.attemptRequest(ctx, c, requestContext, targetNode)
+		partialMerged, _, partialMergedOK = evaluateAttempt(currentRetryCode, activeCallCount)
+	}
+
+	if partialPlan != nil {
+		status := c.Response.StatusCode()
+		if requestContext.Error != nil || (status != 0 && status != consts.StatusOK && !(activeCallCount == 0 && status == consts.StatusNoContent)) {
+			callErr := partialBatchCallError(requestContext, "upstream error")
+			writePartialBatchFailure(c, requestContext, partialPlan, status, callErr, currentRetryCode)
+		} else if partialMergedOK {
+			setReplacedJSONResponse(c, requestContext, consts.StatusOK, partialMerged)
+		} else {
+			fallbackErr := &ejrpc.ErrorObject{
+				Code:    ejrpc.InternalErrorCode,
+				Message: ejrpc.ServerErrorMsg,
+				Data:    "invalid upstream batch response",
+			}
+			requestContext.Error = fallbackErr
+			requestContext.ResponseBody = &ejrpc.ResponseObject{
+				Jsonrpc: "2.0",
+				Error:   fallbackErr,
+				ID:      bytes.Clone(jsonNullBytes),
+			}
+			writePartialBatchFailure(c, requestContext, partialPlan, consts.StatusOK, fallbackErr, currentRetryCode)
+		}
 	}
 }
 
 // writeNoBackend answers a request no node can serve. msg is the error data
 // the failure metrics classify on.
 func writeNoBackend(c *app.RequestContext, requestContext *types.RequestContext, err error, msg string) {
+	writeNoBackendForRetry(c, requestContext, err, msg, 0)
+}
+
+func writeNoBackendForRetry(c *app.RequestContext, requestContext *types.RequestContext, err error, msg string, failedTargetErrCode int) {
 	log.Error("failed to get node", err, log.Any("reason", msg))
 	object, retErr := ejrpc.BadGateway(errors.New(msg))
 	requestContext.Error = retErr
 	requestContext.ResponseBody = object
+	if partialPlan, _ := requestContext.PartialBatch.(*partialBatchPlan); partialPlan != nil {
+		writePartialBatchFailure(c, requestContext, partialPlan, consts.StatusOK, object.Error, failedTargetErrCode)
+		return
+	}
 	requestContext.WriteError(c, consts.StatusOK, object)
 }
 
@@ -521,13 +648,18 @@ func (lb *LoadBalancer) attemptRequest(ctx context.Context, c *app.RequestContex
 
 	targetNode.ReverseProxy.ServeHTTP(ctx, c)
 
+	if requestContext != nil && requestContext.PartialBatch != nil {
+		decodePartialBatchAttemptEncoding(c, requestContext)
+	}
+
 	if c.Response.StatusCode() == consts.StatusGatewayTimeout {
+		resetResponse(c, requestContext)
 		object, retErr := ejrpc.GatewayTimeout(errors.New("reverse proxy gateway timeout"))
 		requestContext.Error = retErr
 		requestContext.ResponseBody = object
 		requestContext.WriteError(c, consts.StatusGatewayTimeout, object)
-	}
-	if c.Response.StatusCode() == consts.StatusBadGateway {
+	} else if c.Response.StatusCode() == consts.StatusBadGateway {
+		resetResponse(c, requestContext)
 		object, retErr := ejrpc.BadGateway(errors.New("reverse proxy bad gateway"))
 		requestContext.Error = retErr
 		requestContext.ResponseBody = object
@@ -657,18 +789,58 @@ func (lb *LoadBalancer) generateRequestContext(ctx context.Context, request *pro
 
 	requestContext.RawRequestBody, requestContext.RequestBody, requestContext.RequestBodySize, requestContext.Error = ejrpc.ParseRequest(request)
 	if requestContext.Error != nil {
+		if errors.Is(requestContext.Error, ejrpc.ErrParseBatch) {
+			if rawBody, bodyErr := request.BodyE(); bodyErr == nil && ejrpc.IsBatch(rawBody) && stdjson.Valid(rawBody) {
+				requestContext.RawRequestBody = rawBody
+				requestContext.RequestBodySize = len(rawBody)
+				requestContext.IsBatch = true
+				requestContext.Error = nil
+				lb.prepareRawBatch(requestContext)
+				return requestContext
+			}
+		}
 		return requestContext
 	}
-	requestContext.IsBatch = len(requestContext.RequestBody) > 1
+	if len(requestContext.RequestBody) == 0 {
+		invalidErr := &ejrpc.ErrorObject{
+			Code:    ejrpc.InvalidRequestCode,
+			Message: ejrpc.InvalidRequestMsg,
+			Data:    "request batch must not be empty",
+		}
+		requestContext.ResponseBody = &ejrpc.ResponseObject{
+			Jsonrpc: "2.0",
+			Error:   invalidErr,
+			ID:      []byte("null"),
+		}
+		requestContext.Error = invalidErr
+		return requestContext
+	}
+	requestContext.IsBatch = ejrpc.IsBatch(requestContext.RawRequestBody)
 	if !requestContext.IsBatch {
+		if requestContext.RequestBody[0] == nil {
+			invalidErr := &ejrpc.ErrorObject{
+				Code:    ejrpc.InvalidRequestCode,
+				Message: ejrpc.InvalidRequestMsg,
+				Data:    "request must not be nil",
+			}
+			requestContext.ResponseBody = &ejrpc.ResponseObject{
+				Jsonrpc: "2.0",
+				Error:   invalidErr,
+				ID:      []byte("null"),
+			}
+			requestContext.Error = invalidErr
+			return requestContext
+		}
 		// The parsed method borrows the request body. Metric series and trace
 		// attributes outlive the request, so own it once here.
 		requestContext.Method = ejrpc.RPCMethod(strings.Clone(string(requestContext.RequestBody[0].Method)))
-	}
-	for _, req := range requestContext.RequestBody {
-		if requestContext.Error = ejrpc.ValidateRequest(req); requestContext.Error != nil {
+		if requestContext.Error = ejrpc.ValidateRequest(requestContext.RequestBody[0]); requestContext.Error != nil {
 			requestContext.ResponseBody, requestContext.Error = ejrpc.BadRequest(requestContext.Error)
-			break
+		}
+	} else {
+		lb.prepareParsedBatch(requestContext)
+		if requestContext.Error != nil || requestContext.PartialBatch != nil {
+			return requestContext
 		}
 	}
 

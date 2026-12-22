@@ -2,12 +2,15 @@ package etcd
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Chaintable/nodex-proxy/discovery"
 	"github.com/Chaintable/nodex-proxy/lib/log"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -378,7 +381,7 @@ func newTestDiscover() *Discover {
 func TestDispatchPutRecordsKnownKeys(t *testing.T) {
 	r := newTestDiscover()
 
-	r.dispatchPut("1/nodes/n1", []byte(`{"address":"10.0.0.1","port":8545,"nodeType":2,"stateType":1}`))
+	r.dispatchPut(context.Background(), "1/nodes/n1", []byte(`{"address":"10.0.0.1","port":8545,"nodeType":2,"stateType":1}`))
 
 	node := <-r.nodeChannel
 	assert.Equal(t, "1", node.ChainId)
@@ -387,7 +390,7 @@ func TestDispatchPutRecordsKnownKeys(t *testing.T) {
 	assert.Contains(t, r.knownKeys, "1/nodes/n1")
 
 	// Unparseable payloads are not delivered and must not be tracked.
-	r.dispatchPut("1/nodes/bad", []byte(`{not json`))
+	r.dispatchPut(context.Background(), "1/nodes/bad", []byte(`{not json`))
 	assert.NotContains(t, r.knownKeys, "1/nodes/bad")
 	assert.Empty(t, r.nodeChannel)
 }
@@ -397,10 +400,10 @@ func TestDispatchPutRecordsKnownKeys(t *testing.T) {
 func TestDispatchDeletePrevValueFallback(t *testing.T) {
 	r := newTestDiscover()
 
-	r.dispatchPut("1/nodes/n1", []byte(`{"address":"10.0.0.1","port":8545,"nodeType":2,"stateType":1}`))
+	r.dispatchPut(context.Background(), "1/nodes/n1", []byte(`{"address":"10.0.0.1","port":8545,"nodeType":2,"stateType":1}`))
 	<-r.nodeChannel
 
-	r.dispatchDelete("1/nodes/n1", nil)
+	r.dispatchDelete(context.Background(), "1/nodes/n1", nil)
 
 	node := <-r.nodeChannel
 	assert.Equal(t, EVENT_DELETE, node.ChangeType)
@@ -412,11 +415,11 @@ func TestDispatchDeletePrevValueFallback(t *testing.T) {
 func TestDispatchDeleteNativeNode(t *testing.T) {
 	r := newTestDiscover()
 
-	r.dispatchPut("1/nativeNodes/n1", []byte(`{"address":"10.0.0.2","port":8545,"nodeType":1,"stateType":1}`))
+	r.dispatchPut(context.Background(), "1/nativeNodes/n1", []byte(`{"address":"10.0.0.2","port":8545,"nodeType":1,"stateType":1}`))
 	put := <-r.nodeChannel
 	assert.Equal(t, "native", put.Source)
 
-	r.dispatchDelete("1/nativeNodes/n1", nil)
+	r.dispatchDelete(context.Background(), "1/nativeNodes/n1", nil)
 	del := <-r.nodeChannel
 	assert.Equal(t, EVENT_DELETE, del.ChangeType)
 	assert.Equal(t, "native", del.Source)
@@ -429,10 +432,14 @@ type fakeKV struct {
 	resp  *clientv3.GetResponse
 	err   error
 	calls int
+	onGet func()
 }
 
 func (f *fakeKV) Get(ctx context.Context, key string, opts ...clientv3.OpOption) (*clientv3.GetResponse, error) {
 	f.calls++
+	if f.onGet != nil {
+		f.onGet()
+	}
 	return f.resp, f.err
 }
 
@@ -557,9 +564,302 @@ func TestWatchResyncGetFailureKeepsRevision(t *testing.T) {
 func TestDispatchDeleteGatewayWithoutPrevValue(t *testing.T) {
 	r := newTestDiscover()
 
-	r.dispatchDelete("1/gateway", nil)
+	r.dispatchDelete(context.Background(), "1/gateway", nil)
 
 	gateway := <-r.gatewayChannel
 	assert.Equal(t, "1", gateway.ChainId)
 	assert.Equal(t, EVENT_DELETE, gateway.ChangeType)
+}
+
+func TestInitDoesNotBlockAbove1000Keys(t *testing.T) {
+	log.InitLogger("error")
+
+	const totalNodes = 1250
+	kvs := make([]*mvccpb.KeyValue, 0, totalNodes+2)
+	for i := 0; i < totalNodes; i++ {
+		kvs = append(kvs, &mvccpb.KeyValue{
+			Key:   []byte(fmt.Sprintf("1/nodes/n%d", i)),
+			Value: []byte(fmt.Sprintf(`{"address":"10.0.%d.%d","port":8545,"nodeType":1,"stateType":1}`, i/256, i%256)),
+		})
+	}
+	kvs = append(kvs,
+		&mvccpb.KeyValue{
+			Key:   []byte("1/lastBlockNumber"),
+			Value: []byte(`{"latestBlockNumber":"0x1234"}`),
+		},
+		&mvccpb.KeyValue{
+			Key:   []byte("1/version"),
+			Value: []byte(`{"version":"v1"}`),
+		},
+	)
+
+	r := &Discover{
+		quit:      make(chan struct{}),
+		keyPrefix: "",
+		knownKeys: make(map[string][]byte),
+	}
+	blockCh := make(chan clientv3.WatchResponse)
+	r.kv = &fakeKV{resp: &clientv3.GetResponse{
+		Header: &pb.ResponseHeader{Revision: 100},
+		Kvs:    kvs,
+	}}
+	r.watcher = &fakeWatcher{d: r, chans: []clientv3.WatchChan{blockCh}}
+
+	var closeOnce sync.Once
+	t.Cleanup(func() {
+		closeOnce.Do(func() { close(r.quit) })
+	})
+
+	type initResult struct {
+		nodeCh    chan *discovery.TargetNode
+		heightCh  <-chan *discovery.ChainHeight
+		versionCh <-chan *discovery.ChainVersion
+		err       error
+	}
+	done := make(chan initResult, 1)
+	go func() {
+		nodeCh, heightCh, _, _, versionCh, err := r.Init(context.Background())
+		done <- initResult{nodeCh: nodeCh, heightCh: heightCh, versionCh: versionCh, err: err}
+	}()
+
+	var res initResult
+	select {
+	case res = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Init deadlocked with >1000 keys before any consumer started reading")
+	}
+	require.NoError(t, res.err)
+	require.Equal(t, totalNodes, len(res.nodeCh))
+
+	seen := make(map[string]struct{}, totalNodes)
+	for i := 0; i < totalNodes; i++ {
+		node := <-res.nodeCh
+		seen[node.NodeKey] = struct{}{}
+	}
+	require.Len(t, seen, totalNodes)
+
+	height := <-res.heightCh
+	require.Equal(t, "1", height.ChainId)
+	version := <-res.versionCh
+	require.Equal(t, "1", version.ChainId)
+	require.Equal(t, "v1", version.Version)
+}
+
+func TestWatchConfigUnblocksOnCloseWhenChannelFull(t *testing.T) {
+	t.Run("close quit unblocks watchConfig", func(t *testing.T) {
+		r := newTestDiscover()
+		r.nodeChannel = make(chan *discovery.TargetNode, 1)
+		r.nodeChannel <- &discovery.TargetNode{NodeKey: "prefilled"}
+
+		ch1 := make(chan clientv3.WatchResponse, 1)
+		ch1 <- clientv3.WatchResponse{
+			Header: pb.ResponseHeader{Revision: 2},
+			Events: []*clientv3.Event{{
+				Type: clientv3.EventTypePut,
+				Kv: &mvccpb.KeyValue{
+					Key:   []byte("1/nodes/overflow"),
+					Value: []byte(`{"address":"10.0.0.1","port":8545,"nodeType":1,"stateType":1}`),
+				},
+			}},
+		}
+		r.watcher = &fakeWatcher{d: r, chans: []clientv3.WatchChan{ch1}}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			r.watchConfig(context.Background())
+		}()
+
+		// Wait until processWatchEvents has consumed ch1 and is blocked in sendDiscoveryEvent.
+		require.Eventually(t, func() bool {
+			return len(ch1) == 0
+		}, 2*time.Second, 5*time.Millisecond)
+
+		close(r.quit)
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("watchConfig remained blocked on full nodeChannel after quit was closed")
+		}
+	})
+
+	t.Run("cancel ctx unblocks blocked sendDiscoveryEvent", func(t *testing.T) {
+		r := newTestDiscover()
+		r.nodeChannel = make(chan *discovery.TargetNode, 1)
+		r.nodeChannel <- &discovery.TargetNode{NodeKey: "prefilled"}
+
+		ch1 := make(chan clientv3.WatchResponse, 1)
+		ch1 <- clientv3.WatchResponse{
+			Header: pb.ResponseHeader{Revision: 2},
+			Events: []*clientv3.Event{{
+				Type: clientv3.EventTypePut,
+				Kv: &mvccpb.KeyValue{
+					Key:   []byte("1/nodes/overflow"),
+					Value: []byte(`{"address":"10.0.0.1","port":8545,"nodeType":1,"stateType":1}`),
+				},
+			}},
+		}
+		// Closing ch1 simulates etcd closing the watch stream when ctx is canceled.
+		close(ch1)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- r.processWatchEvents(ctx, ch1)
+		}()
+
+		require.Eventually(t, func() bool {
+			return len(ch1) == 0
+		}, 2*time.Second, 5*time.Millisecond)
+
+		cancel()
+
+		select {
+		case err := <-errCh:
+			require.Error(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("processWatchEvents remained blocked on full nodeChannel after ctx cancellation")
+		}
+	})
+}
+
+func TestInitReturnsErrorOnCanceledContext(t *testing.T) {
+	log.InitLogger("error")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	r := &Discover{
+		quit:      make(chan struct{}),
+		keyPrefix: "",
+		knownKeys: make(map[string][]byte),
+	}
+	r.kv = &fakeKV{
+		onGet: cancel,
+		resp: &clientv3.GetResponse{
+			Header: &pb.ResponseHeader{Revision: 10},
+			Kvs: []*mvccpb.KeyValue{
+				{
+					Key:   []byte("1/nodes/n1"),
+					Value: []byte(`{"address":"10.0.0.1","port":8545,"nodeType":1,"stateType":1}`),
+				},
+			},
+		},
+	}
+	r.watcher = &fakeWatcher{d: r}
+
+	nodeCh, heightCh, gatewayCh, mirrorCh, versionCh, err := r.Init(ctx)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, nodeCh)
+	require.Nil(t, heightCh)
+	require.Nil(t, gatewayCh)
+	require.Nil(t, mirrorCh)
+	require.Nil(t, versionCh)
+	require.Empty(t, r.knownKeys, "canceled Init must not record undelivered keys in knownKeys")
+}
+
+func TestWatchConfigStopsOnContextCancel(t *testing.T) {
+	t.Run("during active watch", func(t *testing.T) {
+		r := newTestDiscover()
+		r.watchRevision = 10
+
+		watchStarted := make(chan struct{}, 1)
+		ch1 := make(chan clientv3.WatchResponse)
+		fw := &fakeWatcher{d: r, chans: []clientv3.WatchChan{ch1}}
+		r.watcher = &notifyWatcher{
+			inner: fw,
+			onWatch: func() {
+				select {
+				case watchStarted <- struct{}{}:
+				default:
+				}
+			},
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			r.watchConfig(ctx)
+		}()
+
+		select {
+		case <-watchStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("watch never started")
+		}
+
+		cancelAt := time.Now()
+		cancel()
+
+		select {
+		case <-done:
+			require.Less(t, time.Since(cancelAt), 300*time.Millisecond)
+		case <-time.After(2 * time.Second):
+			t.Fatal("watchConfig did not stop promptly on ctx cancel during active watch")
+		}
+		require.Len(t, fw.revs, 1, "watchConfig must not issue retry Watch calls after ctx cancellation")
+	})
+
+	t.Run("during retry backoff", func(t *testing.T) {
+		r := newTestDiscover()
+		r.watchRevision = 10
+
+		ch1 := make(chan clientv3.WatchResponse)
+		close(ch1) // immediate transient watch failure -> enters 1s retry backoff
+		watchStarted := make(chan struct{}, 1)
+		fw := &fakeWatcher{d: r, chans: []clientv3.WatchChan{ch1}}
+		r.watcher = &notifyWatcher{
+			inner: fw,
+			onWatch: func() {
+				select {
+				case watchStarted <- struct{}{}:
+				default:
+				}
+			},
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			r.watchConfig(ctx)
+		}()
+
+		select {
+		case <-watchStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("watch never started")
+		}
+
+		// Allow watchConfig to enter the 1-second retry timer.
+		time.Sleep(30 * time.Millisecond)
+		cancelAt := time.Now()
+		cancel()
+
+		select {
+		case <-done:
+			require.Less(t, time.Since(cancelAt), 300*time.Millisecond)
+		case <-time.After(2 * time.Second):
+			t.Fatal("watchConfig did not stop promptly on ctx cancel during retry backoff")
+		}
+		require.Len(t, fw.revs, 1, "watchConfig must not retry Watch after ctx cancellation during backoff")
+	})
+}
+
+type notifyWatcher struct {
+	clientv3.Watcher
+	inner   *fakeWatcher
+	onWatch func()
+}
+
+func (n *notifyWatcher) Watch(ctx context.Context, key string, opts ...clientv3.OpOption) clientv3.WatchChan {
+	ch := n.inner.Watch(ctx, key, opts...)
+	if n.onWatch != nil {
+		n.onWatch()
+	}
+	return ch
 }

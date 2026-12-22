@@ -36,6 +36,9 @@ func jRPCMethodDeniedHertz(deniedMethods *[]jsonrpc.RPCMethod) types.ProcessorFu
 	}
 	return func(c *app.RequestContext, processData *types.RequestContext) {
 		for _, req := range processData.RequestBody {
+			if req == nil {
+				continue
+			}
 			if _, ok := deniedMethodMap[req.Method]; ok {
 				var respObj *jsonrpc.ResponseObject
 				respObj, processData.Error = jsonrpc.ErrorResponse(errObject, nil)
@@ -91,7 +94,7 @@ func requestMirrorHertz(timeout time.Duration, config types.RequestMirrorConfig,
 		_, _ = io.Copy(io.Discard, resp.Body)
 	}
 	return func(c *app.RequestContext, processData *types.RequestContext) {
-		mirrorURLs := mirrorMap.GetMirrorURLs(processData.ChainId)
+		mirrorURLs := SelectAllowedMirrorURLs(mirrorMap, mirrorLimiter, processData.ChainId)
 		if len(mirrorURLs) == 0 {
 			return
 		}
@@ -107,12 +110,8 @@ func requestMirrorHertz(timeout time.Duration, config types.RequestMirrorConfig,
 		})
 		body := make([]byte, len(processData.RawRequestBody))
 		copy(body, processData.RawRequestBody)
-		chainId := processData.ChainId
 
 		for _, url := range mirrorURLs {
-			if !mirrorLimiter.Allow(chainId, url) {
-				continue
-			}
 			go doMirrorRequest(method, header, body, url)
 		}
 
@@ -154,7 +153,13 @@ func getLatestBlockHertz(heightMap HeightMap) types.ProcessorFuncHertz {
 
 				return
 			}
-			// SetBody overwrites the buffer the parsed requests borrow from.
+			// SetBody overwrites the buffer that both the parsed requests and
+			// RawRequestBody (e.g. for chunked requests) may borrow from, while
+			// later pre-processors such as requestMirrorHertz forward the
+			// original RawRequestBody.
+			if len(processData.RawRequestBody) > 0 {
+				processData.RawRequestBody = bytes.Clone(processData.RawRequestBody)
+			}
 			jsonrpc.OwnRequests(processData.RequestBody)
 			c.Request.SetBody(rawBytes)
 			log.Debug("getLatestBlock request rewritten", log.Any("request_body_size", len(rawBytes)))

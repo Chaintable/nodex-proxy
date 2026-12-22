@@ -90,7 +90,14 @@ func (c Config) ValidateAdminListen() error {
 	if err != nil || n < 1 || n > 65535 {
 		return fmt.Errorf("admin_listen %q: port must be a number in 1-65535", c.AdminListen)
 	}
-	for _, other := range []struct{ key, port string }{{"listen", c.Listen}, {"metric_listen", c.MetricListen}} {
+	others := []struct{ key, port string }{
+		{"listen", c.Listen},
+		{"metric_listen", c.MetricListen},
+	}
+	if c.TLS.Enabled() {
+		others = append(others, struct{ key, port string }{"tls.listen", c.TLS.Listen})
+	}
+	for _, other := range others {
 		// listen and metric_listen are passed to net.Listen as-is, so they
 		// may be service names.
 		if m, err := net.LookupPort("tcp", other.port); err == nil && m == n {

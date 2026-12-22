@@ -1,7 +1,6 @@
 package jsonrpc
 
 import (
-	"fmt"
 	"sync"
 
 	"golang.org/x/time/rate"
@@ -13,19 +12,22 @@ type MirrorLimiter interface {
 	RemoveLimit(chainId, mirrorURL string)
 }
 
+// ChainMirrorLimiter is an optional extension of MirrorLimiter that supports
+// removing every rate limiter registered for a chain in one operation.
+type ChainMirrorLimiter interface {
+	MirrorLimiter
+	RemoveChainLimits(chainId string)
+}
+
 type mirrorLimiter struct {
-	limiters map[string]*rate.Limiter
+	limiters map[string]map[string]*rate.Limiter
 	sync.RWMutex
 }
 
 func NewMirrorLimiter() MirrorLimiter {
 	return &mirrorLimiter{
-		limiters: make(map[string]*rate.Limiter),
+		limiters: make(map[string]map[string]*rate.Limiter),
 	}
-}
-
-func (ml *mirrorLimiter) makeKey(chainId, mirrorURL string) string {
-	return fmt.Sprintf("%s:%s", chainId, mirrorURL)
 }
 
 func (ml *mirrorLimiter) UpdateLimit(chainId, mirrorURL string, rps int) bool {
@@ -33,32 +35,54 @@ func (ml *mirrorLimiter) UpdateLimit(chainId, mirrorURL string, rps int) bool {
 		return false
 	}
 
-	key := ml.makeKey(chainId, mirrorURL)
 	ml.Lock()
 	defer ml.Unlock()
 
 	if rps == 0 {
-		delete(ml.limiters, key)
-	} else {
-		ml.limiters[key] = rate.NewLimiter(rate.Limit(rps), rps)
+		if chainLimiters := ml.limiters[chainId]; chainLimiters != nil {
+			delete(chainLimiters, mirrorURL)
+			if len(chainLimiters) == 0 {
+				delete(ml.limiters, chainId)
+			}
+		}
+		return true
 	}
+
+	chainLimiters := ml.limiters[chainId]
+	if chainLimiters == nil {
+		chainLimiters = make(map[string]*rate.Limiter)
+		ml.limiters[chainId] = chainLimiters
+	}
+	chainLimiters[mirrorURL] = rate.NewLimiter(rate.Limit(rps), rps)
 	return true
 }
 
 func (ml *mirrorLimiter) RemoveLimit(chainId, mirrorURL string) {
-	key := ml.makeKey(chainId, mirrorURL)
 	ml.Lock()
-	delete(ml.limiters, key)
+	if chainLimiters := ml.limiters[chainId]; chainLimiters != nil {
+		delete(chainLimiters, mirrorURL)
+		if len(chainLimiters) == 0 {
+			delete(ml.limiters, chainId)
+		}
+	}
+	ml.Unlock()
+}
+
+func (ml *mirrorLimiter) RemoveChainLimits(chainId string) {
+	ml.Lock()
+	delete(ml.limiters, chainId)
 	ml.Unlock()
 }
 
 func (ml *mirrorLimiter) Allow(chainId, mirrorURL string) bool {
-	key := ml.makeKey(chainId, mirrorURL)
 	ml.RLock()
-	limiter, exists := ml.limiters[key]
+	var limiter *rate.Limiter
+	if chainLimiters := ml.limiters[chainId]; chainLimiters != nil {
+		limiter = chainLimiters[mirrorURL]
+	}
 	ml.RUnlock()
 
-	if !exists {
+	if limiter == nil {
 		return true
 	}
 	return limiter.Allow()

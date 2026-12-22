@@ -57,6 +57,9 @@ func TestValidateAdminListen(t *testing.T) {
 	cfg = defaultConfig
 	cfg.MetricListen = "8665"
 	require.ErrorContains(t, cfg.ValidateAdminListen(), "metric_listen")
+	cfg = defaultConfig
+	cfg.TLS.Listen = "8665"
+	require.ErrorContains(t, cfg.ValidateAdminListen(), "tls.listen")
 	cfg.AdminListen = "127.0.0.1:9665"
 	require.NoError(t, cfg.ValidateAdminListen())
 }

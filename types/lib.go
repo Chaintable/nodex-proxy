@@ -49,21 +49,23 @@ type RequestContext struct {
 	// RequestBody borrows the hertz request body (see jsonrpc.ParseRequest):
 	// copy what must outlive the request, and call jsonrpc.OwnRequests before
 	// rewriting the body.
-	RequestBody      []*jsonrpc.RequestObject `json:"request_body"`
-	Method           jsonrpc.RPCMethod        `json:"method"`
-	IsBatch          bool                     `json:"is_batch"`
-	ResponseBody     *jsonrpc.ResponseObject  `json:"-"`
-	RequestBodySize  int                      `json:"request_body_size"`
-	ResponseBodySize int                      `json:"response_body_size"`
-	BlockContext     *BlockContext            `json:"block_context"`
-	blockContextFn   func() *BlockContext
-	blockContextDone bool
-	BaseChainId      string `json:"base_chain_id"`
-	ChainUUID        string `json:"chain_uuid"`
-	ChainId          string `json:"chain_id"`
-	TargetNodeAddr   string `json:"target_node_addr"`
-	Archive          bool   `json:"archive"`
-	Native           bool   `json:"native"`
+	RequestBody       []*jsonrpc.RequestObject  `json:"request_body"`
+	Method            jsonrpc.RPCMethod         `json:"method"`
+	IsBatch           bool                      `json:"is_batch"`
+	ResponseBody      *jsonrpc.ResponseObject   `json:"-"`
+	BatchResponseBody []*jsonrpc.ResponseObject `json:"-"`
+	PartialBatch      any                       `json:"-"`
+	RequestBodySize   int                       `json:"request_body_size"`
+	ResponseBodySize  int                       `json:"response_body_size"`
+	BlockContext      *BlockContext             `json:"block_context"`
+	blockContextFn    func() *BlockContext
+	blockContextDone  bool
+	BaseChainId       string `json:"base_chain_id"`
+	ChainUUID         string `json:"chain_uuid"`
+	ChainId           string `json:"chain_id"`
+	TargetNodeAddr    string `json:"target_node_addr"`
+	Archive           bool   `json:"archive"`
+	Native            bool   `json:"native"`
 
 	responseErrorKeyKnown bool
 	responseHasErrorKey   bool

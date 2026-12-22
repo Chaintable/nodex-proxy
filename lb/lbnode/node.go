@@ -33,11 +33,20 @@ func DefaultClientOptions() []rconfig.ClientOption {
 	}
 }
 
+func newConfiguredClient(opts ...rconfig.ClientOption) (*client.Client, error) {
+	c, err := client.NewClient(opts...)
+	if err != nil {
+		return nil, err
+	}
+	attachHostConcurrencyGate(c)
+	return c, nil
+}
+
 // InitSharedClient builds the hertz client shared by every node's reverse
 // proxy. Nodes created before the call keep the client they were built with,
 // so call it once at startup before nodes are discovered.
 func InitSharedClient(opts ...rconfig.ClientOption) error {
-	c, err := client.NewClient(opts...)
+	c, err := newConfiguredClient(opts...)
 	if err != nil {
 		return err
 	}
@@ -51,7 +60,7 @@ func getSharedClient() (*client.Client, error) {
 	sharedClientLock.Lock()
 	defer sharedClientLock.Unlock()
 	if sharedClient == nil {
-		c, err := client.NewClient(DefaultClientOptions()...)
+		c, err := newConfiguredClient(DefaultClientOptions()...)
 		if err != nil {
 			return nil, err
 		}
