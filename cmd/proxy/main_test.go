@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -391,5 +392,46 @@ func TestAdminDrainWaitShutsDownWhenRPCNeverDid(t *testing.T) {
 		require.NoError(t, err)
 	case <-time.After(10 * time.Second):
 		t.Fatal("admin server did not stop")
+	}
+}
+
+func TestRPCAndTLSServersCapMaxKeepBodySize(t *testing.T) {
+	require.Equal(t, 64<<10, rpcMaxKeepBodySize)
+
+	rpcSrv := newRPCServer("127.0.0.1:0", testExitWait)
+	require.Equal(t, rpcMaxKeepBodySize, rpcSrv.GetOptions().MaxKeepBodySize)
+
+	dir := t.TempDir()
+	writeTestCert(t, dir, 1)
+	certs, err := newCertReloader(t.Context(), filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key"), time.Hour)
+	require.NoError(t, err)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+
+	tlsSrv := newTLSServer(ln, certs, func(_ context.Context, _ *app.RequestContext) {}, testExitWait)
+	require.Equal(t, rpcMaxKeepBodySize, tlsSrv.GetOptions().MaxKeepBodySize)
+
+	oversized := make([]byte, 256<<10)
+	for i := range oversized {
+		oversized[i] = 'a'
+	}
+
+	for name, srv := range map[string]*server.Hertz{
+		"rpc": rpcSrv,
+		"tls": tlsSrv,
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := srv.NewContext()
+			c.Response.SetMaxKeepBodySize(srv.GetOptions().MaxKeepBodySize)
+
+			// Bodies larger than MaxKeepBodySize release their backing slice on Reset.
+			c.Response.SetBody(oversized)
+			require.GreaterOrEqual(t, cap(c.Response.BodyBytes()), len(oversized))
+			c.Response.Reset()
+			require.Empty(t, c.Response.BodyBytes())
+			require.Zero(t, cap(c.Response.BodyBytes()),
+				"resetting an oversized response must release backing slice capacity > MaxKeepBodySize")
+		})
 	}
 }

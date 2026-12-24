@@ -51,7 +51,11 @@ func NewCommonLabelMetrics(host types.ProcessorHost, target types.ProcessorTarge
 }
 
 func (m CommonLabelMetrics) IncrCallsStarted(method jsonrpc.RPCMethod, sourcedapp string) {
-	callsStarted.WithLabelValues(m.host, m.target, m.chainID, m.chainVersion, string(method), sourcedapp).Inc()
+	startedMetrics.incr(startedMetricKey{
+		CommonLabelMetrics: m,
+		method:             method,
+		sourceDapp:         sourcedapp,
+	})
 }
 
 func (m CommonLabelMetrics) IncrCallsFailed(code jsonrpc.ErrorCode, method jsonrpc.RPCMethod, upstreamRelated bool, reason string, nodeAddr string) {

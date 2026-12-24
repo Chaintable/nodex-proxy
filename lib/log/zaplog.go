@@ -22,12 +22,25 @@ package log
 
 import (
 	"strings"
+	"sync/atomic"
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
 
-var logger *zap.Logger
+var logger atomic.Pointer[zap.Logger]
+
+func init() {
+	InitLogger("info")
+}
+
+func currentLogger() *zap.Logger {
+	if l := logger.Load(); l != nil {
+		return l
+	}
+	InitLogger("info")
+	return logger.Load()
+}
 
 func InitLogger(level string) {
 	logLevel := zap.InfoLevel
@@ -60,7 +73,7 @@ func buildLoggerWithConfig(config zap.Config) {
 	if err != nil {
 		panic("init zap logger: " + err.Error())
 	}
-	logger = zapLogger
+	logger.Store(zapLogger)
 }
 
 func Any(key string, value interface{}) zap.Field {
@@ -69,33 +82,33 @@ func Any(key string, value interface{}) zap.Field {
 
 // Info ...
 func Info(msg string, fields ...zap.Field) {
-	logger.Info(msg, fields...)
+	currentLogger().Info(msg, fields...)
 }
 
 // Warn ...
 func Warn(msg string, fields ...zap.Field) {
-	logger.Warn(msg, fields...)
+	currentLogger().Warn(msg, fields...)
 }
 
 // Error ...
 func Error(msg string, err error, fields ...zap.Field) {
 	fields = append(fields, zap.Error(err))
-	logger.Error(msg, fields...)
+	currentLogger().Error(msg, fields...)
 }
 
 // Debug  ...
 func Debug(msg string, fields ...zap.Field) {
-	logger.Debug(msg, fields...)
+	currentLogger().Debug(msg, fields...)
 }
 
 // DebugEnabled reports whether debug logs are emitted. Hot paths should guard
 // log.Debug calls with it so field construction is skipped entirely.
 func DebugEnabled() bool {
-	return logger.Core().Enabled(zap.DebugLevel)
+	return currentLogger().Core().Enabled(zap.DebugLevel)
 }
 
 // Fatal ...
 func Fatal(msg string, err error, fields ...zap.Field) {
 	fields = append(fields, zap.Error(err))
-	logger.Fatal(msg, fields...)
+	currentLogger().Fatal(msg, fields...)
 }

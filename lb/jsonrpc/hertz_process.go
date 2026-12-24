@@ -4,14 +4,18 @@ import (
 	"bytes"
 	"io"
 	"net/http"
+	"runtime"
 	"strings"
 	"time"
+	"unsafe"
 
+	"github.com/Chaintable/nodex-proxy/internal/jsonscan"
 	"github.com/Chaintable/nodex-proxy/jsonrpc"
 	"github.com/Chaintable/nodex-proxy/lb/jsonrpc/metrics"
 	"github.com/Chaintable/nodex-proxy/lib/log"
 	"github.com/Chaintable/nodex-proxy/types"
 	nJson "github.com/bytedance/sonic"
+	"github.com/bytedance/sonic/ast"
 	"github.com/cloudwego/hertz/pkg/app"
 	"go.opentelemetry.io/otel/attribute"
 )
@@ -162,7 +166,9 @@ func getLatestBlockHertz(heightMap HeightMap) types.ProcessorFuncHertz {
 			}
 			jsonrpc.OwnRequests(processData.RequestBody)
 			c.Request.SetBody(rawBytes)
-			log.Debug("getLatestBlock request rewritten", log.Any("request_body_size", len(rawBytes)))
+			if log.DebugEnabled() {
+				log.Debug("getLatestBlock request rewritten", log.Any("request_body_size", len(rawBytes)))
+			}
 
 		} else {
 			var respObj *jsonrpc.ResponseObject
@@ -181,10 +187,15 @@ func parseJRPCResponseBodyHertz() types.ProcessorFuncHertz {
 		if len(body) == 0 {
 			return
 		}
-		// Media types are case-insensitive (RFC 9110 §8.3.1); ToLower is
-		// alloc-free for the all-lowercase values every known upstream sends.
-		if !strings.Contains(strings.ToLower(c.Response.Header.Get("Content-Type")), "application/json") ||
-			strings.Contains(strings.ToLower(c.Response.Header.Get("Transfer-Encoding")), "chunked") {
+		// Fast-path common lowercase application/json without string conversion,
+		// falling back to case-insensitive matching (RFC 9110 §8.3.1).
+		ct := c.Response.Header.ContentType()
+		isJSON := bytes.Contains(ct, []byte("application/json")) || strings.Contains(strings.ToLower(string(ct)), "application/json")
+		if !isJSON {
+			return
+		}
+		if te := c.Response.Header.Peek("Transfer-Encoding"); len(te) > 0 &&
+			(bytes.Contains(te, []byte("chunked")) || strings.Contains(strings.ToLower(string(te)), "chunked")) {
 			return
 		}
 		processData.ResponseBodySize = len(body)
@@ -193,8 +204,13 @@ func parseJRPCResponseBodyHertz() types.ProcessorFuncHertz {
 			return
 		}
 		// A success response carries no "error" member; skip the unmarshal
-		// entirely so the common path stays parse-free.
+		// entirely so the common path stays parse-free. When "error" appears
+		// only nested inside a large "result" (e.g. callTracer subcall errors),
+		// verify the top-level keys without copying the body before unmarshalling.
 		if !processData.CachedResponseContainsErrorKey(body) {
+			return
+		}
+		if processData.Error == nil && isValidSuccessWithoutTopLevelError(body) {
 			return
 		}
 
@@ -244,12 +260,14 @@ func observabilityLogHertz(config types.ObservabilityLogProcessorConfig) types.P
 				observe = duration >= time.Duration(threshold)*time.Millisecond
 			}
 			if (config.EnableErrorLog && processData.ResponseBody != nil && processData.ResponseBody.Error != nil) || (observe) {
-				attributes := append(processData.LogAttributes(), log.MillisDurationAttribute("duration", time.Since(processData.Start)))
-				if processData.ResponseBody != nil && processData.ResponseBody.Error != nil {
-					attributes = append(attributes, attribute.Int("ErrorCode", int(processData.ResponseBody.Error.Code)))
-					attributes = append(attributes, attribute.String("ErrorMessage", string(processData.ResponseBody.Error.Message)))
-				}
-				log.Observe("observability log", attributes...)
+				log.ObserveLazy("observability log", func() []attribute.KeyValue {
+					attributes := append(processData.LogAttributes(), log.MillisDurationAttribute("duration", duration))
+					if processData.ResponseBody != nil && processData.ResponseBody.Error != nil {
+						attributes = append(attributes, attribute.Int("ErrorCode", int(processData.ResponseBody.Error.Code)))
+						attributes = append(attributes, attribute.String("ErrorMessage", string(processData.ResponseBody.Error.Message)))
+					}
+					return attributes
+				})
 			}
 		}
 	}
@@ -331,12 +349,92 @@ func failureNodeAddr(processData *types.RequestContext) string {
 	return processData.TargetNodeAddr
 }
 
+// isValidSuccessWithoutTopLevelError reports whether body is guaranteed to
+// decode cleanly into jsonrpc.RawResponseObject with Error == nil. Any
+// backslash (the syntax check can skip string escapes), exponent or oversized
+// integer literal (arm64 Sonic optdec rejects float64 overflow inside skipped
+// values), non-ASCII key, top-level "error" member, or non-string "jsonrpc"
+// value declines the fast path so nJson.Unmarshal preserves exact error
+// reporting.
+func isValidSuccessWithoutTopLevelError(body []byte) bool {
+	if len(body) == 0 || !hasOnlySafeUnescapedTokens(body) {
+		return false
+	}
+	// Sonic v1.15.2's native arm64 Valid can intermittently accept malformed
+	// nested values (e.g. trailing commas); GetWithOptions(ValidateJSON: true)
+	// validates the root without copying it, and ScanObject below rejects
+	// trailing data.
+	if runtime.GOARCH == "arm64" && nJson.APIKind == nJson.UseSonicJSON {
+		if _, err := nJson.GetWithOptions(body, ast.SearchOptions{ValidateJSON: true}); err != nil {
+			return false
+		}
+	} else if !nJson.Valid(body) {
+		return false
+	}
+	s := unsafe.String(unsafe.SliceData(body), len(body))
+	i := jsonscan.SkipSpace(s, 0)
+	if i >= len(s) || s[i] != '{' {
+		return false
+	}
+	declined := false
+	hasTopLevelError := false
+	end, ok := jsonscan.ScanObject(s, i, func(key string, keyEscaped bool, vs, ve int) bool {
+		if keyEscaped || !jsonscan.IsPlainASCII(key) {
+			declined = true
+			return false
+		}
+		if strings.EqualFold(key, "error") {
+			hasTopLevelError = true
+			return false
+		}
+		if strings.EqualFold(key, "jsonrpc") {
+			if ve-vs < 2 || s[vs] != '"' || s[ve-1] != '"' || !jsonscan.IsPlainASCII(s[vs+1:ve-1]) {
+				declined = true
+				return false
+			}
+		}
+		return true
+	})
+	return ok && !declined && !hasTopLevelError && jsonscan.SkipSpace(s, end) == len(s)
+}
+
+func hasOnlySafeUnescapedTokens(body []byte) bool {
+	if bytes.IndexByte(body, '\\') >= 0 {
+		return false
+	}
+	// Without escapes, the next quote ends a string. Skip long trace/hex data in one SIMD search.
+	digits := 0
+	for i := 0; i < len(body); i++ {
+		c := body[i]
+		switch {
+		case c == '"':
+			n := bytes.IndexByte(body[i+1:], '"')
+			if n < 0 {
+				return false
+			}
+			i += n + 1
+			digits = 0
+		case c >= '0' && c <= '9':
+			digits++
+			if digits > 20 {
+				return false
+			}
+		// Only a numeric mantissa can introduce an exponent; JSON booleans true/false end in 'e'.
+		case (c == 'e' || c == 'E') && digits > 0:
+			return false
+		case c != '.':
+			digits = 0
+		}
+	}
+	return true
+}
+
 func classifyFailureReason(code jsonrpc.ErrorCode, msg jsonrpc.ErrorMsg, data interface{}, fallbackErr error) string {
-	rawData := strings.ToLower(extractErrorDataString(data))
-	rawMsg := strings.ToLower(string(msg))
-	rawErr := ""
-	if fallbackErr != nil {
-		rawErr = strings.ToLower(fallbackErr.Error())
+	rawErr := func() string {
+		if fallbackErr == nil {
+			return ""
+		}
+		return strings.ToLower(fallbackErr.Error())
 	}
 
 	// Keep buckets finite but detailed for operational diagnosis.
@@ -352,16 +450,18 @@ func classifyFailureReason(code jsonrpc.ErrorCode, msg jsonrpc.ErrorMsg, data in
 	case jsonrpc.ParseErrorCode:
 		return "parse_error"
 	case jsonrpc.InvalidResponseCode:
-		if strings.Contains(rawErr, "unmarshal") {
+		reason := rawErr()
+		if strings.Contains(reason, "unmarshal") {
 			return "response_unmarshal_failed"
 		}
-		if strings.Contains(rawErr, "timeout") {
+		if strings.Contains(reason, "timeout") {
 			return "response_parse_timeout"
 		}
 		return "invalid_response"
 	case jsonrpc.ExtWaitingTargetResponseTimeout:
 		return "upstream_gateway_timeout"
 	case jsonrpc.InternalErrorCode:
+		rawData := strings.ToLower(extractErrorDataString(data))
 		if strings.Contains(rawData, "no native backends available") {
 			return "no_native_backends_available"
 		}
@@ -377,12 +477,12 @@ func classifyFailureReason(code jsonrpc.ErrorCode, msg jsonrpc.ErrorMsg, data in
 		if strings.Contains(rawData, "marshal") {
 			return "request_transform_failed"
 		}
-		if strings.Contains(rawMsg, "server error") {
+		if strings.Contains(strings.ToLower(string(msg)), "server error") {
 			return "server_error_other"
 		}
 		return "internal_error_other"
 	default:
-		if strings.Contains(rawErr, "timeout") || strings.Contains(rawData, "timeout") {
+		if strings.Contains(rawErr(), "timeout") || strings.Contains(strings.ToLower(extractErrorDataString(data)), "timeout") {
 			return "timeout_other"
 		}
 		return "rpc_error_other"

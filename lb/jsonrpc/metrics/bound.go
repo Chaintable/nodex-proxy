@@ -21,7 +21,63 @@ type methodMetricKey struct {
 const (
 	maxMethodMetricEntries    = 16 * 1024
 	maxMethodMetricLabelBytes = 1024
+
+	maxStartedMetricEntries    = 16 * 1024
+	maxStartedMetricLabelBytes = 1024
 )
+
+type startedMetricKey struct {
+	CommonLabelMetrics
+	method     jsonrpc.RPCMethod
+	sourceDapp string
+}
+
+type startedMetricCache struct {
+	entries sync.Map // startedMetricKey -> prometheus.Counter
+	mu      sync.Mutex
+	size    int
+	limit   int
+	full    atomic.Bool
+}
+
+var startedMetrics = startedMetricCache{limit: maxStartedMetricEntries}
+
+func (k startedMetricKey) bind() prometheus.Counter {
+	return callsStarted.WithLabelValues(k.host, k.target, k.chainID, k.chainVersion, string(k.method), k.sourceDapp)
+}
+
+func (cache *startedMetricCache) counterFor(key startedMetricKey) prometheus.Counter {
+	if len(key.host)+len(key.target)+len(key.chainID)+len(key.chainVersion)+len(key.method)+len(key.sourceDapp) > maxStartedMetricLabelBytes {
+		return nil
+	}
+	if existing, ok := cache.entries.Load(key); ok {
+		return existing.(prometheus.Counter)
+	}
+	if cache.full.Load() {
+		return nil
+	}
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if existing, ok := cache.entries.Load(key); ok {
+		return existing.(prometheus.Counter)
+	}
+	if cache.size >= cache.limit {
+		cache.full.Store(true)
+		return nil
+	}
+	counter := key.bind()
+	cache.entries.Store(key, counter)
+	cache.size++
+	return counter
+}
+
+func (cache *startedMetricCache) incr(key startedMetricKey) {
+	if counter := cache.counterFor(key); counter != nil {
+		counter.Inc()
+		return
+	}
+	key.bind().Inc()
+}
 
 type methodMetricCache struct {
 	entries sync.Map   // methodMetricKey -> *methodHandles
