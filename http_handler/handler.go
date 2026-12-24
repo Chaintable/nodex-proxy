@@ -1008,6 +1008,11 @@ func (h *Handler) AddLocalMirror(ctx context.Context, c *app.RequestContext) {
 		return
 	}
 
+	if req.RateLimit != nil && *req.RateLimit < 0 {
+		writeError(c, consts.StatusBadRequest, "rateLimit must be non-negative")
+		return
+	}
+
 	// Assemble addrKey
 	addrKey := fmt.Sprintf("%s:%d", req.Address, req.Port)
 
@@ -1020,13 +1025,9 @@ func (h *Handler) AddLocalMirror(ctx context.Context, c *app.RequestContext) {
 		RateLimit: req.RateLimit,
 	}
 
-	// Add to MirrorMap
-	h.mirrorHandler.GetMirrorMap().AddMirrorTarget(chainId, addrKey, target)
-
-	// Update rate limiter if configured
-	if req.RateLimit != nil && *req.RateLimit > 0 {
-		h.mirrorHandler.GetMirrorLimiter().UpdateLimit(chainId, target.URL(), *req.RateLimit)
-	}
+	// Atomically update MirrorMap and MirrorLimiter so concurrent bulk deletes
+	// cannot strip the limiter while leaving the mirror target active.
+	jsonrpc.UpsertMirrorTarget(h.mirrorHandler.GetMirrorMap(), h.mirrorHandler.GetMirrorLimiter(), chainId, addrKey, target)
 
 	c.JSON(consts.StatusCreated, map[string]interface{}{
 		"message": "mirror target added successfully",
@@ -1074,11 +1075,8 @@ func (h *Handler) DeleteLocalMirror(ctx context.Context, c *app.RequestContext) 
 	addrKey := fmt.Sprintf("%s:%d", req.Address, req.Port)
 	mirrorURL := fmt.Sprintf("http://%s:%d", req.Address, req.Port)
 
-	// Delete from MirrorMap
-	h.mirrorHandler.GetMirrorMap().DeleteMirrorTarget(chainId, addrKey)
-
-	// Remove from rate limiter
-	h.mirrorHandler.GetMirrorLimiter().RemoveLimit(chainId, mirrorURL)
+	// Atomically delete from MirrorMap and MirrorLimiter.
+	jsonrpc.RemoveMirrorTarget(h.mirrorHandler.GetMirrorMap(), h.mirrorHandler.GetMirrorLimiter(), chainId, addrKey, mirrorURL)
 
 	c.JSON(consts.StatusOK, map[string]string{
 		"message": "mirror target deleted successfully",
@@ -1094,8 +1092,8 @@ func (h *Handler) DeleteAllLocalMirrors(ctx context.Context, c *app.RequestConte
 		return
 	}
 
-	// Delete all mirrors for the chain
-	h.mirrorHandler.GetMirrorMap().DeleteChainMirrors(chainId)
+	// Atomically delete all mirrors and their rate limiters for the chain.
+	jsonrpc.ClearChainMirrors(h.mirrorHandler.GetMirrorMap(), h.mirrorHandler.GetMirrorLimiter(), chainId)
 
 	c.JSON(consts.StatusOK, map[string]string{
 		"message": "all mirror targets deleted successfully",
@@ -1178,6 +1176,11 @@ func (h *Handler) AddMirror(ctx context.Context, c *app.RequestContext) {
 
 	if req.Port <= 0 || req.Port > 65535 {
 		writeError(c, consts.StatusBadRequest, "port must be between 1 and 65535")
+		return
+	}
+
+	if req.RateLimit != nil && *req.RateLimit < 0 {
+		writeError(c, consts.StatusBadRequest, "rateLimit must be non-negative")
 		return
 	}
 

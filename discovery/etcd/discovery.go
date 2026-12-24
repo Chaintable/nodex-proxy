@@ -105,11 +105,16 @@ func (r *Discover) Init(ctx context.Context) (chan *discovery.TargetNode, <-chan
 		log.Error("failed to get initial value", err)
 		return nil, nil, nil, nil, nil, err
 	}
-	nodeChannel := make(chan *discovery.TargetNode, 1000)
-	heightChannel := make(chan *discovery.ChainHeight, 1000)
-	gatewayChannel := make(chan *discovery.Gateway, 1000)
-	mirrorChannel := make(chan *discovery.MirrorTarget, 1000)
-	versionChannel := make(chan *discovery.ChainVersion, 1000)
+	// Size each channel to hold at least the full initial snapshot: Init
+	// populates the channels synchronously before returning them to callers
+	// that start their consumer goroutines afterwards, so a fixed 1000-slot
+	// buffer deadlocked once any category exceeded 1000 keys.
+	chanCap := max(1000, len(resp.Kvs))
+	nodeChannel := make(chan *discovery.TargetNode, chanCap)
+	heightChannel := make(chan *discovery.ChainHeight, chanCap)
+	gatewayChannel := make(chan *discovery.Gateway, chanCap)
+	mirrorChannel := make(chan *discovery.MirrorTarget, chanCap)
+	versionChannel := make(chan *discovery.ChainVersion, chanCap)
 	r.nodeChannel = nodeChannel
 	r.heightChan = heightChannel
 	r.gatewayChannel = gatewayChannel
@@ -117,7 +122,17 @@ func (r *Discover) Init(ctx context.Context) (chan *discovery.TargetNode, <-chan
 	r.versionChannel = versionChannel
 
 	for _, kv := range resp.Kvs {
-		r.dispatchPut(string(kv.Key), kv.Value)
+		if err := r.dispatchPut(ctx, string(kv.Key), kv.Value); err != nil {
+			return nil, nil, nil, nil, nil, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, nil, nil, nil, err
+	}
+	select {
+	case <-r.quit:
+		return nil, nil, nil, nil, nil, errDiscoverClosed
+	default:
 	}
 	r.watchRevision = resp.Header.Revision
 	go r.watchConfig(ctx)
@@ -126,7 +141,20 @@ func (r *Discover) Init(ctx context.Context) (chan *discovery.TargetNode, <-chan
 }
 
 func (r *Discover) watchConfig(ctx context.Context) {
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
 	for {
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
+		select {
+		case <-r.quit:
+			return
+		default:
+		}
+
 		// Resume from the revision right after the last one we processed so
 		// etcd replays everything missed during a disconnect; skipping ahead
 		// to the latest revision would silently drop PUT/DELETE events.
@@ -135,18 +163,29 @@ func (r *Discover) watchConfig(ctx context.Context) {
 		if err == nil {
 			return // quit 信号触发时退出
 		}
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
 		log.Error("watch channel error, will retry", err)
 
+		timer := time.NewTimer(time.Second)
 		select {
 		case <-r.quit:
+			timer.Stop()
 			return
-		case <-time.After(time.Second): // 重连前等待1秒
+		case <-ctxDone:
+			timer.Stop()
+			return
+		case <-timer.C: // 重连前等待1秒
 		}
 
 		if errors.Is(err, errWatchCompacted) {
 			// The revision we need was compacted away and can no longer be
 			// replayed; reconcile against a fresh snapshot instead.
 			if err := r.resync(ctx); err != nil {
+				if (ctx != nil && ctx.Err() != nil) || errors.Is(err, errDiscoverClosed) {
+					return
+				}
 				log.Error("failed to resync after compaction, will retry", err)
 			}
 		}
@@ -155,7 +194,10 @@ func (r *Discover) watchConfig(ctx context.Context) {
 
 // errWatchCompacted marks a watch failure whose missed events cannot be
 // replayed, requiring a full snapshot resync.
-var errWatchCompacted = errors.New("watch revision compacted")
+var (
+	errWatchCompacted = errors.New("watch revision compacted")
+	errDiscoverClosed = errors.New("discover closed")
+)
 
 // resync reconciles local state with a fresh snapshot: it synthesizes
 // DELETE events for known keys that disappeared while the watch was broken
@@ -175,7 +217,9 @@ func (r *Discover) resync(ctx context.Context) error {
 	for key, lastValue := range r.knownKeys {
 		if _, ok := liveKeys[key]; !ok {
 			log.Info("synthesizing delete for key removed while watch was broken", log.Any("key", key))
-			r.dispatchDelete(key, lastValue)
+			if err := r.dispatchDelete(ctx, key, lastValue); err != nil {
+				return err
+			}
 		}
 	}
 	for _, kv := range resp.Kvs {
@@ -183,7 +227,9 @@ func (r *Discover) resync(ctx context.Context) error {
 		if lastValue, ok := r.knownKeys[key]; ok && bytes.Equal(lastValue, kv.Value) {
 			continue
 		}
-		r.dispatchPut(key, kv.Value)
+		if err := r.dispatchPut(ctx, key, kv.Value); err != nil {
+			return err
+		}
 	}
 
 	r.watchRevision = resp.Header.Revision
@@ -191,10 +237,16 @@ func (r *Discover) resync(ctx context.Context) error {
 }
 
 func (r *Discover) processWatchEvents(ctx context.Context, watchChan clientv3.WatchChan) error {
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
 	for {
 		select {
 		case <-r.quit:
 			return nil
+		case <-ctxDone:
+			return ctx.Err()
 		case watchResp, ok := <-watchChan:
 			if !ok {
 				return fmt.Errorf("watch channel closed")
@@ -212,14 +264,21 @@ func (r *Discover) processWatchEvents(ctx context.Context, watchChan clientv3.Wa
 				return fmt.Errorf("watch canceled")
 			}
 			for _, event := range watchResp.Events {
+				var dispatchErr error
 				if event.Type == clientv3.EventTypePut {
-					r.dispatchPut(string(event.Kv.Key), event.Kv.Value)
+					dispatchErr = r.dispatchPut(ctx, string(event.Kv.Key), event.Kv.Value)
 				} else {
 					var prevValue []byte
 					if event.PrevKv != nil {
 						prevValue = event.PrevKv.Value
 					}
-					r.dispatchDelete(string(event.Kv.Key), prevValue)
+					dispatchErr = r.dispatchDelete(ctx, string(event.Kv.Key), prevValue)
+				}
+				if dispatchErr != nil {
+					if errors.Is(dispatchErr, errDiscoverClosed) {
+						return nil
+					}
+					return dispatchErr
 				}
 			}
 			r.watchRevision = watchResp.Header.Revision
@@ -267,17 +326,47 @@ func parseKey(key string) (kind keyKind, chainId, sub string) {
 	return keyUnknown, "", ""
 }
 
+func sendDiscoveryEvent[T any](ctx context.Context, quit <-chan struct{}, ch chan<- T, v T) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	select {
+	case <-quit:
+		return errDiscoverClosed
+	default:
+	}
+
+	if ctx == nil {
+		select {
+		case ch <- v:
+			return nil
+		case <-quit:
+			return errDiscoverClosed
+		}
+	}
+	select {
+	case ch <- v:
+		return nil
+	case <-quit:
+		return errDiscoverClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // dispatchPut parses a PUT for key and forwards it to the matching channel,
 // recording the key/value in knownKeys for resync and PrevKV fallback. Only
 // the Init goroutine and the watch goroutine may call it.
-func (r *Discover) dispatchPut(key string, value []byte) {
+func (r *Discover) dispatchPut(ctx context.Context, key string, value []byte) error {
 	kind, chainId, sub := parseKey(key)
 	switch kind {
 	case keyNode, keyNativeNode:
 		var node discovery.TargetNode
 		if err := json.Unmarshal(value, &node); err != nil {
 			log.Error("failed to unmarshal value for key", err, log.Any("key", key), log.Any("chain_id", chainId))
-			return
+			return nil
 		}
 		node.NodeKey = sub
 		node.ChangeType = EVENT_PUT
@@ -285,56 +374,64 @@ func (r *Discover) dispatchPut(key string, value []byte) {
 		if kind == keyNativeNode {
 			node.Source = "native"
 		}
+		if err := sendDiscoveryEvent(ctx, r.quit, r.nodeChannel, &node); err != nil {
+			return err
+		}
 		r.knownKeys[key] = value
-		r.nodeChannel <- &node
 	case keyHeight:
 		var height discovery.ChainHeight
 		if err := json.Unmarshal(value, &height); err != nil {
 			log.Error("failed to unmarshal value for key", err, log.Any("key", key), log.Any("chain_id", chainId))
-			return
+			return nil
 		}
 		height.ChainId = chainId
 		// heights have no DELETE semantics, so they are not tracked in knownKeys
-		r.heightChan <- &height
+		return sendDiscoveryEvent(ctx, r.quit, r.heightChan, &height)
 	case keyGateway:
 		var gateway discovery.Gateway
 		if err := json.Unmarshal(value, &gateway); err != nil {
 			log.Error("failed to unmarshal value for key", err, log.Any("key", key), log.Any("chain_id", chainId))
-			return
+			return nil
 		}
 		gateway.ChainId = chainId
 		gateway.ChangeType = EVENT_PUT
+		if err := sendDiscoveryEvent(ctx, r.quit, r.gatewayChannel, &gateway); err != nil {
+			return err
+		}
 		r.knownKeys[key] = value
-		r.gatewayChannel <- &gateway
 	case keyMirror:
 		var mirror discovery.MirrorTarget
 		if err := json.Unmarshal(value, &mirror); err != nil {
 			log.Error("failed to unmarshal mirror target", err, log.Any("key", key), log.Any("chain_id", chainId))
-			return
+			return nil
 		}
 		mirror.ChainId = chainId
 		mirror.AddrKey = sub
+		if err := sendDiscoveryEvent(ctx, r.quit, r.mirrorChannel, &mirror); err != nil {
+			return err
+		}
 		r.knownKeys[key] = value
-		r.mirrorChannel <- &mirror
 	case keyVersion:
-		r.knownKeys[key] = value
-		r.versionChannel <- &discovery.ChainVersion{
+		if err := sendDiscoveryEvent(ctx, r.quit, r.versionChannel, &discovery.ChainVersion{
 			ChainId:    chainId,
 			Version:    parseVersionValue(value),
 			ChangeType: EVENT_PUT,
+		}); err != nil {
+			return err
 		}
+		r.knownKeys[key] = value
 	}
+	return nil
 }
 
 // dispatchDelete parses a DELETE for key and forwards it to the matching
 // channel. prevValue may be nil (etcd omits PrevKV in some cases); the last
 // value recorded in knownKeys is used as a fallback so consumers still get
 // node type/source details. Only the watch goroutine may call it.
-func (r *Discover) dispatchDelete(key string, prevValue []byte) {
+func (r *Discover) dispatchDelete(ctx context.Context, key string, prevValue []byte) error {
 	if prevValue == nil {
 		prevValue = r.knownKeys[key]
 	}
-	delete(r.knownKeys, key)
 
 	kind, chainId, sub := parseKey(key)
 	switch kind {
@@ -352,10 +449,14 @@ func (r *Discover) dispatchDelete(key string, prevValue []byte) {
 			node.Source = "native"
 		}
 		log.Info("node delete event detected", log.Any("key", key), log.Any("chain_id", chainId), log.Any("node_key", sub))
-		r.nodeChannel <- &node
+		if err := sendDiscoveryEvent(ctx, r.quit, r.nodeChannel, &node); err != nil {
+			return err
+		}
 	case keyGateway:
 		// Deleting a gateway only needs the chain; the old value is irrelevant.
-		r.gatewayChannel <- &discovery.Gateway{ChainId: chainId, ChangeType: EVENT_DELETE}
+		if err := sendDiscoveryEvent(ctx, r.quit, r.gatewayChannel, &discovery.Gateway{ChainId: chainId, ChangeType: EVENT_DELETE}); err != nil {
+			return err
+		}
 	case keyMirror:
 		var mirror discovery.MirrorTarget
 		if prevValue != nil {
@@ -366,14 +467,20 @@ func (r *Discover) dispatchDelete(key string, prevValue []byte) {
 		mirror.ChainId = chainId
 		mirror.AddrKey = sub
 		mirror.Deleted = true
-		r.mirrorChannel <- &mirror
+		if err := sendDiscoveryEvent(ctx, r.quit, r.mirrorChannel, &mirror); err != nil {
+			return err
+		}
 	case keyVersion:
-		r.versionChannel <- &discovery.ChainVersion{
+		if err := sendDiscoveryEvent(ctx, r.quit, r.versionChannel, &discovery.ChainVersion{
 			ChainId:    chainId,
 			Version:    parseVersionValue(prevValue),
 			ChangeType: EVENT_DELETE,
+		}); err != nil {
+			return err
 		}
 	}
+	delete(r.knownKeys, key)
+	return nil
 }
 
 func normalizeMultiVersionChainID(raw string) string {

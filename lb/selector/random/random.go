@@ -3,6 +3,7 @@ package random
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 
@@ -200,7 +201,7 @@ func (r *Random) GetArchiveNodes(chainId string) ([]*lbnode.Node, bool) {
 	defer r.lock.RUnlock()
 
 	nodes, exists := r.archiveNodes[chainId]
-	return nodes, exists
+	return slices.Clone(nodes), exists
 }
 
 func (r *Random) GetStateNodes(chainId string) ([]*lbnode.Node, bool) {
@@ -208,7 +209,7 @@ func (r *Random) GetStateNodes(chainId string) ([]*lbnode.Node, bool) {
 	defer r.lock.RUnlock()
 
 	nodes, exists := r.stateNodes[chainId]
-	return nodes, exists
+	return slices.Clone(nodes), exists
 }
 
 func (r *Random) GetNativeNodes(chainId string) ([]*lbnode.Node, bool) {
@@ -216,7 +217,7 @@ func (r *Random) GetNativeNodes(chainId string) ([]*lbnode.Node, bool) {
 	defer r.lock.RUnlock()
 
 	nodes, exists := r.nativeNodes[chainId]
-	return nodes, exists
+	return slices.Clone(nodes), exists
 }
 
 func (r *Random) GetAllChainsIDs() []string {

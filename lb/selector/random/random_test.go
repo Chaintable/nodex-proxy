@@ -2,7 +2,9 @@ package random
 
 import (
 	"context"
+	"fmt"
 	"reflect"
+	"sync"
 	"testing"
 
 	"github.com/Chaintable/nodex-proxy/discovery"
@@ -87,4 +89,85 @@ func TestRandomGetNodeHonorsWeights(t *testing.T) {
 	require.Zero(t, hits["zero"], "a zero-weight node must never be selected")
 	require.InDelta(t, 0.25, float64(hits["one"])/rounds, 0.02)
 	require.InDelta(t, 0.75, float64(hits["three"])/rounds, 0.02)
+}
+
+func TestRandomConcurrentReadWriteSnapshots(t *testing.T) {
+	r := New(TempPickNodes, nil)
+	ctx := context.Background()
+
+	newNode := func(key, ip string, port int, role discovery.NodeType, source string) *lbnode.Node {
+		node, err := lbnode.New(key, ip, port, 100, role, lbnode.WithSource(source))
+		require.NoError(t, err)
+		node.SetState(lbnode.StateAvailable)
+		return node
+	}
+
+	// Seed initial nodes across all three pools.
+	for i := 0; i < 4; i++ {
+		key := fmt.Sprintf("node-%d", i)
+		require.NoError(t, r.UpsertNode(ctx, "1", discovery.NodeTypeState, newNode(key, "10.0.0.1", 8545+i, discovery.NodeTypeState, "official")))
+		require.NoError(t, r.UpsertNode(ctx, "1", discovery.NodeTypeArchive, newNode(key, "10.0.1.1", 8545+i, discovery.NodeTypeArchive, "official")))
+		require.NoError(t, r.UpsertNode(ctx, "1", discovery.NodeTypeState, newNode(key, "10.0.2.1", 8545+i, discovery.NodeTypeState, "native")))
+	}
+
+	const iterations = 250
+	var wg sync.WaitGroup
+
+	// Readers continuously inspect returned slices from all three getters.
+	for readerIdx := 0; readerIdx < 4; readerIdx++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				if stateNodes, ok := r.GetStateNodes("1"); ok {
+					for _, n := range stateNodes {
+						_ = n.Key()
+						_ = n.Addr()
+					}
+				}
+				if archiveNodes, ok := r.GetArchiveNodes("1"); ok {
+					for _, n := range archiveNodes {
+						_ = n.Key()
+						_ = n.Addr()
+					}
+				}
+				if nativeNodes, ok := r.GetNativeNodes("1"); ok {
+					for _, n := range nativeNodes {
+						_ = n.Key()
+						_ = n.Addr()
+					}
+				}
+			}
+		}()
+	}
+
+	// Writers continuously replace nodes in place (changed IP/Port triggers
+	// nodes[i] = node in UpsertInto) and remove/re-add nodes across all pools.
+	for writerIdx := 0; writerIdx < 3; writerIdx++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				key := fmt.Sprintf("node-%d", i%4)
+				ip := fmt.Sprintf("10.%d.%d.%d", id, (i/250)%255, i%250+1)
+				port := 9000 + (i % 100)
+
+				stateNode := newNode(key, ip, port, discovery.NodeTypeState, "official")
+				archiveNode := newNode(key, ip, port+100, discovery.NodeTypeArchive, "official")
+				nativeNode := newNode(key, ip, port+200, discovery.NodeTypeState, "native")
+
+				_ = r.UpsertNode(ctx, "1", discovery.NodeTypeState, stateNode)
+				_ = r.UpsertNode(ctx, "1", discovery.NodeTypeArchive, archiveNode)
+				_ = r.UpsertNode(ctx, "1", discovery.NodeTypeState, nativeNode)
+
+				if i%3 == 0 {
+					_ = r.RemoveNode(ctx, "1", discovery.NodeTypeState, stateNode)
+					_ = r.RemoveNode(ctx, "1", discovery.NodeTypeArchive, archiveNode)
+					_ = r.RemoveNode(ctx, "1", discovery.NodeTypeState, nativeNode)
+				}
+			}
+		}(writerIdx)
+	}
+
+	wg.Wait()
 }

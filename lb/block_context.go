@@ -19,6 +19,9 @@ import (
 // are forwarded unchanged; validating other arguments belongs to the upstream.
 func (lb *LoadBalancer) ParseBlockContext(requestBody []*ejrpc.RequestObject) *types.BlockContext {
 	for _, req := range requestBody {
+		if req == nil {
+			continue
+		}
 		second := req.Method == ejrpc.ContractMultiCall || req.Method == ejrpc.SimulateTransactions || req.Method == ejrpc.EstimateGas
 		raw, count, err := blockContextArgument(req.Params, second)
 		if err != nil {
