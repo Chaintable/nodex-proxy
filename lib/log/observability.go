@@ -28,6 +28,15 @@ func Observe(msg string, attributes ...attribute.KeyValue) {
 	)
 }
 
+// ObserveLazy builds attributes synchronously only when zap's level and
+// sampling checks accept the entry. Like Observe, it calls observabilityLogger
+// directly to preserve AddCallerSkip(1).
+func ObserveLazy(msg string, build func() []attribute.KeyValue) {
+	if ce := observabilityLogger.Check(zap.InfoLevel, msg); ce != nil {
+		ce.Write(zap.Any("Attributes", attribute.NewSet(build()...).MarshalLog()))
+	}
+}
+
 func EpochNanosTimeAttribute(k string, t time.Time) attribute.KeyValue {
 	return attribute.Int64(k, t.UnixNano())
 }

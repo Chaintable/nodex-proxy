@@ -382,6 +382,7 @@ func (lb *LoadBalancer) buildBatchOutcome(
 	slots := make([]partialBatchSlot, len(reqs))
 	validReqs := make([]*ejrpc.RequestObject, 0, len(reqs))
 	validIndices := make([]int, 0, len(reqs))
+	validBytes := 0
 	validCallCount := 0
 	var firstErr error
 
@@ -412,6 +413,7 @@ func (lb *LoadBalancer) buildBatchOutcome(
 		}
 		validReqs = append(validReqs, req)
 		validIndices = append(validIndices, i)
+		validBytes += elemBounds[i][1] - elemBounds[i][0]
 		if isNotification {
 			slots[i] = partialBatchSlot{kind: batchSlotValidNotification}
 		} else {
@@ -440,6 +442,7 @@ func (lb *LoadBalancer) buildBatchOutcome(
 	// Partially valid batch: assemble validPayload from exact raw element slices
 	// so omitted params and notifications are preserved verbatim.
 	var payload bytes.Buffer
+	payload.Grow(validBytes + len(validIndices) + 1)
 	payload.WriteByte('[')
 	for idx, origIdx := range validIndices {
 		if idx > 0 {
@@ -449,7 +452,7 @@ func (lb *LoadBalancer) buildBatchOutcome(
 		payload.Write(rawBody[b[0]:b[1]])
 	}
 	payload.WriteByte(']')
-	validPayload := bytes.Clone(payload.Bytes())
+	validPayload := payload.Bytes()
 
 	// Mirror only the validated subset so rejected elements (including ones
 	// carrying denied methods with invalid IDs) never leak to mirror targets.

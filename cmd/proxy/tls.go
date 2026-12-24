@@ -85,6 +85,7 @@ func (r *certReloader) getCertificate(*tls.ClientHelloInfo) (*tls.Certificate, e
 // the plaintext server is a separate engine and stays on netpoll.
 func newTLSServer(ln net.Listener, certs *certReloader, rpcHandler app.HandlerFunc, exitWait time.Duration) *server.Hertz {
 	h := server.Default(
+		server.WithMaxKeepBodySize(rpcMaxKeepBodySize),
 		server.WithListener(ln),
 		server.WithTLS(&tls.Config{
 			MinVersion:     tls.VersionTLS13,

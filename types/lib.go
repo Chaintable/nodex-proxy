@@ -7,7 +7,6 @@ import (
 	"github.com/Chaintable/nodex-proxy/jsonrpc"
 	"github.com/Chaintable/nodex-proxy/lib/log"
 	"github.com/bytedance/sonic"
-	nJson "github.com/bytedance/sonic"
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/ethereum/go-ethereum/rpc"
 	"go.opentelemetry.io/otel/attribute"
@@ -171,10 +170,11 @@ func (p PostProcessorProcessorsHertz) Call(c *app.RequestContext, processData *R
 }
 
 func (p *RequestContext) LogAttributes() []attribute.KeyValue {
-	requestBodyStr, _ := nJson.Marshal(p.RequestBody)
-	result := []attribute.KeyValue{
+	requestBodyStr, _ := sonic.MarshalString(p.RequestBody)
+	// Pre-size with room for caller-appended duration, ErrorCode, and ErrorMessage.
+	return append(make([]attribute.KeyValue, 0, 15),
 		log.EpochNanosTimeAttribute("Start", p.Start),
-		attribute.Key("RequestBody").String(string(requestBodyStr)),
+		attribute.Key("RequestBody").String(requestBodyStr),
 		attribute.Key("Host").String(string(p.Host)),
 		attribute.Key("Target").String(string(p.Target)),
 		attribute.Key("SourceBiz").String(p.SourceBiz),
@@ -185,8 +185,7 @@ func (p *RequestContext) LogAttributes() []attribute.KeyValue {
 		attribute.Key("RequestBodySize").Int(p.RequestBodySize),
 		attribute.Key("ResponseBodySize").Int(p.ResponseBodySize),
 		attribute.Key("Method").String(string(p.Method)),
-	}
-	return result
+	)
 }
 
 func (p *RequestContext) LogField() zap.Field {

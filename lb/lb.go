@@ -6,6 +6,7 @@ import (
 	stdjson "encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -328,8 +329,18 @@ func normalizeChainID(chainID string) string {
 		return ""
 	}
 
+	// Canonical decimal IDs ("1", "56", "42161", etc.) route verbatim with zero
+	// allocations, including values that overflow int64.
+	canonical := len(chainID) == 1 || chainID[0] != '0'
+	for i := 0; canonical && i < len(chainID); i++ {
+		canonical = chainID[i] >= '0' && chainID[i] <= '9'
+	}
+	if canonical {
+		return chainID
+	}
+
 	if chainIDNum, err := parseNumber(chainID); err == nil {
-		return fmt.Sprint(chainIDNum)
+		return strconv.FormatInt(chainIDNum, 10)
 	}
 
 	return chainID
@@ -341,26 +352,28 @@ func splitChainIdentifier(chainID string) (string, string, string) {
 		return "", "", ""
 	}
 
-	parts := strings.SplitN(trimmed, "-", 2)
-	base := parts[0]
-	var uuid string
-	if len(parts) == 2 {
-		uuid = strings.TrimSpace(parts[1])
+	base, uuid, _ := strings.Cut(trimmed, "-")
+	base = normalizeChainID(base)
+	uuid = strings.TrimSpace(uuid)
+	// Avoid pinning an oversized path string behind short metric labels.
+	if len(chainID) > 1024 {
+		if len(base) <= 1024 {
+			base = strings.Clone(base)
+		}
+		if len(uuid) <= 1024 {
+			uuid = strings.Clone(uuid)
+		}
 	}
 
-	return normalizeChainID(base), uuid, trimmed
+	return base, uuid, trimmed
 }
 
 // ParseBaseChainID returns the numeric base chain ID used by process-wide
 // consumers such as usage reporting. Version suffixes are discarded and hex
 // chain IDs are normalized in the same way as RPC routing.
 func ParseBaseChainID(chainID string) (int64, bool) {
-	baseChainID, _, _ := splitChainIdentifier(chainID)
-	if baseChainID == "" {
-		return 0, false
-	}
-
-	numericChainID, err := strconv.ParseInt(baseChainID, 10, 64)
+	baseChainID, _, _ := strings.Cut(chainID, "-")
+	numericChainID, err := parseNumber(baseChainID)
 	if err != nil {
 		return 0, false
 	}
@@ -401,7 +414,7 @@ func (lb *LoadBalancer) ServeHTTP(ctx context.Context, c *app.RequestContext, ch
 	var effectiveChainID string
 	if chainUUID == "" {
 		effectiveChainID = lb.chainVersionRouter.Resolve(baseChainID)
-		if effectiveChainID != baseChainID {
+		if effectiveChainID != baseChainID && log.DebugEnabled() {
 			log.Debug("chain version override applied",
 				log.Any("chain_id", baseChainID),
 				log.Any("target_chain_id", effectiveChainID))
@@ -756,17 +769,23 @@ func (lb *LoadBalancer) parseRPCErrorCodes(responseBody []byte, requestContext *
 		} `json:"error"`
 	}
 
-	codes := rpcErrorCodes{}
+	// Only integer codes escape. Sonic syntax errors can reference trimmed and
+	// are logged synchronously here before the response buffer can be reset.
+	defer runtime.KeepAlive(trimmed)
+	var codes rpcErrorCodes
 
 	// batch response
 	if len(trimmed) > 0 && trimmed[0] == '[' {
 		var resps []rpcResponse
-		if err := sonic.Unmarshal(trimmed, &resps); err != nil {
+		if err := sonic.UnmarshalString(borrowString(trimmed), &resps); err != nil {
 			log.Error("failed to unmarshal batch response, err ", err)
 			return nil
 		}
 		for _, r := range resps {
 			if r.Error != nil {
+				if codes == nil {
+					codes = make(rpcErrorCodes)
+				}
 				codes[r.Error.Code] = struct{}{}
 			}
 		}
@@ -774,12 +793,12 @@ func (lb *LoadBalancer) parseRPCErrorCodes(responseBody []byte, requestContext *
 	}
 
 	var resp rpcResponse
-	if err := sonic.Unmarshal(trimmed, &resp); err != nil {
+	if err := sonic.UnmarshalString(borrowString(trimmed), &resp); err != nil {
 		log.Error("failed to unmarshal response, err ", err)
 		return nil
 	}
 	if resp.Error != nil {
-		codes[resp.Error.Code] = struct{}{}
+		codes = rpcErrorCodes{resp.Error.Code: {}}
 	}
 	return codes
 }
@@ -833,7 +852,7 @@ func (lb *LoadBalancer) generateRequestContext(ctx context.Context, request *pro
 		}
 		// The parsed method borrows the request body. Metric series and trace
 		// attributes outlive the request, so own it once here.
-		requestContext.Method = ejrpc.RPCMethod(strings.Clone(string(requestContext.RequestBody[0].Method)))
+		requestContext.Method = ownMethod(requestContext.RequestBody[0].Method)
 		if requestContext.Error = ejrpc.ValidateRequest(requestContext.RequestBody[0]); requestContext.Error != nil {
 			requestContext.ResponseBody, requestContext.Error = ejrpc.BadRequest(requestContext.Error)
 		}
@@ -855,12 +874,12 @@ func (lb *LoadBalancer) generateRequestContext(ctx context.Context, request *pro
 }
 
 func (lb *LoadBalancer) beforeProcess(ctx context.Context, request *protocol.Request) *types.RequestContext {
-	sourceBiz := request.Header.Get(DBKBiz)
-	sourceHost := request.Header.Get(DBKSourceHost)
-	sourceIP := request.Header.Get(DBKSource)
-	sourceEnv := request.Header.Get(DBKEnv)
-	sourceServerVersion := request.Header.Get(DBKServerVersion)
-	useArchive := isArchiveNodeTypeHeaderValue(request.Header.Get(NodexNodeType))
+	sourceBiz := ownSourceHeader(request.Header.Peek(DBKBiz))
+	sourceHost := ownSourceHeader(request.Header.Peek(DBKSourceHost))
+	sourceIP := ownSourceHeader(request.Header.Peek(DBKSource))
+	sourceEnv := ownSourceHeader(request.Header.Peek(DBKEnv))
+	sourceServerVersion := ownSourceHeader(request.Header.Peek(DBKServerVersion))
+	useArchive := bytes.Equal(bytes.TrimSpace(request.Header.Peek(NodexNodeType)), []byte("archive"))
 
 	// TODO: add some general metrics
 	return &types.RequestContext{
@@ -879,8 +898,105 @@ func (lb *LoadBalancer) beforeProcess(ctx context.Context, request *protocol.Req
 	}
 }
 
-func isArchiveNodeTypeHeaderValue(value string) bool {
-	return strings.TrimSpace(value) == "archive"
+func ownSourceHeader(v []byte) string {
+	if len(v) == 0 {
+		return ""
+	}
+	switch string(v) {
+	case "prod":
+		return "prod"
+	case "production":
+		return "production"
+	case "staging":
+		return "staging"
+	case "dev":
+		return "dev"
+	case "test":
+		return "test"
+	case "openapi":
+		return "openapi"
+	case "blockx":
+		return "blockx"
+	case "chaintable":
+		return "chaintable"
+	default:
+		return string(v)
+	}
+}
+
+func ownMethod(m ejrpc.RPCMethod) ejrpc.RPCMethod {
+	switch m {
+	case ejrpc.ContractMultiCall:
+		return ejrpc.ContractMultiCall
+	case ejrpc.GetLatestBlock:
+		return ejrpc.GetLatestBlock
+	case ejrpc.EstimateGas:
+		return ejrpc.EstimateGas
+	case ejrpc.SimulateTransactions:
+		return ejrpc.SimulateTransactions
+	case "getBlockByHeight":
+		return "getBlockByHeight"
+	case "eth_call":
+		return "eth_call"
+	case "eth_multiCall":
+		return "eth_multiCall"
+	case "eth_blockNumber":
+		return "eth_blockNumber"
+	case "eth_chainId":
+		return "eth_chainId"
+	case "eth_getBalance":
+		return "eth_getBalance"
+	case "eth_getLogs":
+		return "eth_getLogs"
+	case "eth_getTransactionByHash":
+		return "eth_getTransactionByHash"
+	case "eth_getTransactionReceipt":
+		return "eth_getTransactionReceipt"
+	case "eth_getBlockByNumber":
+		return "eth_getBlockByNumber"
+	case "eth_getBlockByHash":
+		return "eth_getBlockByHash"
+	case "eth_getBlockReceipts":
+		return "eth_getBlockReceipts"
+	case "eth_getCode":
+		return "eth_getCode"
+	case "eth_getStorageAt":
+		return "eth_getStorageAt"
+	case "eth_getTransactionCount":
+		return "eth_getTransactionCount"
+	case "eth_gasPrice":
+		return "eth_gasPrice"
+	case "eth_maxPriorityFeePerGas":
+		return "eth_maxPriorityFeePerGas"
+	case "eth_feeHistory":
+		return "eth_feeHistory"
+	case "eth_estimateGas":
+		return "eth_estimateGas"
+	case "eth_sendRawTransaction":
+		return "eth_sendRawTransaction"
+	case "net_version":
+		return "net_version"
+	case "web3_clientVersion":
+		return "web3_clientVersion"
+	case "debug_traceTransaction":
+		return "debug_traceTransaction"
+	case "debug_traceCall":
+		return "debug_traceCall"
+	case "debug_traceBlockByNumber":
+		return "debug_traceBlockByNumber"
+	case "debug_traceBlockByHash":
+		return "debug_traceBlockByHash"
+	case "trace_transaction":
+		return "trace_transaction"
+	case "trace_block":
+		return "trace_block"
+	case "trace_call":
+		return "trace_call"
+	case "pre_traceMany":
+		return "pre_traceMany"
+	default:
+		return ejrpc.RPCMethod(strings.Clone(string(m)))
+	}
 }
 
 // GetMirrorMap returns the MirrorMap instance for external access

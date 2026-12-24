@@ -29,6 +29,7 @@ import (
 )
 
 const (
+	rpcMaxKeepBodySize    = 64 << 10
 	maxUpstreamAttempts   = 3
 	shutdownRequestBuffer = 5 * time.Second
 	maxExitWait           = time.Duration(1<<63 - 1)
@@ -198,6 +199,14 @@ func registerAdminRoutes(r route.IRoutes, handler *http_handler.Handler) {
 	r.Any("/debug/pprof/*path", newPprofHandler())
 }
 
+func newRPCServer(hostPort string, exitWait time.Duration) *server.Hertz {
+	return server.Default(
+		server.WithMaxKeepBodySize(rpcMaxKeepBodySize),
+		server.WithHostPorts(hostPort),
+		server.WithExitWaitTime(exitWait),
+	)
+}
+
 // newAdminServer serves the admin routes on ln. main binds ln itself so that
 // an unusable admin_listen fails startup rather than a background goroutine.
 // Client disconnects cancel the request context, so an abandoned CPU profile
@@ -365,10 +374,7 @@ func main() {
 	}()
 	log.Info("admin API listening", log.Any("addr", adminListener.Addr().String()))
 
-	h := server.Default(
-		server.WithHostPorts(fmt.Sprintf("0.0.0.0:%s", cmdlineAndLoadConfig.Listen)),
-		server.WithExitWaitTime(exitWait),
-	)
+	h := newRPCServer(fmt.Sprintf("0.0.0.0:%s", cmdlineAndLoadConfig.Listen), exitWait)
 
 	var recorder usageRecorder
 	if usageCollector != nil {
