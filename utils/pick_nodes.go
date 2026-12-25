@@ -93,7 +93,14 @@ func PickNodes(getBlockContext func() *types.BlockContext, blockHeight *hexutil.
 		return archiveNodes
 	}
 	// State nodes keep the latest 64 blocks.
-	stateLow := new(big.Int).Sub(blockHeight.ToInt(), big.NewInt(64))
+	height := blockHeight.ToInt()
+	if height.IsInt64() && height.Sign() >= 0 {
+		if blockNumber.Int64() >= height.Int64()-64 {
+			return stateNodes
+		}
+		return archiveNodes
+	}
+	stateLow := new(big.Int).Sub(height, big.NewInt(64))
 	if big.NewInt(blockNumber.Int64()).Cmp(stateLow) >= 0 {
 		return stateNodes
 	}

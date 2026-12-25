@@ -68,7 +68,9 @@ or `usage.report_interval` elapses (default `5s`). Missing or blank client IDs
 are reported as `unknown`; `usage` is the aggregated duration in milliseconds
 with a minimum value of `1`.
 `jrpcx_usage_aggregation_keys` exposes the current in-memory key count,
-including batches being written. Usage
+including batches being written, and `jrpcx_usage_rejected_requests_total`
+counts requests skipped when `client-id` exceeds 512 bytes or an active window
+already holds 65,536 keys. Usage
 delivery is best-effort; graceful shutdown sends the final batch, while process
 crashes and Kafka failures may lose data. The topic must already exist.
 
@@ -363,14 +365,14 @@ spec:
               memory: "1Gi"
           livenessProbe:
             httpGet:
-              path: /metrics
-              port: metrics
+              path: /status
+              port: rpc
             initialDelaySeconds: 10
             periodSeconds: 15
           readinessProbe:
             httpGet:
-              path: /metrics
-              port: metrics
+              path: /status
+              port: rpc
             initialDelaySeconds: 5
             periodSeconds: 10
           volumeMounts:
@@ -500,7 +502,7 @@ For Kubernetes, the Deployment template includes Prometheus annotations for auto
 | `jrpcx_rpc_http_status_code` | Counter | HTTP status codes |
 | `jrpcx_tls_cert_reload_errors_total` | Counter | Failed reloads of the HTTPS certificate (no labels) |
 
-Common labels: `host`, `target`, `chain_id`, `chain_version`. Method metrics add `method`; `jrpcx_rpc_calls_started` also adds `sourcedapp`; failures add `status_code`, `upstream_related`, and `reason`.
+Common labels: `host`, `target`, `chain_id`, `chain_version`. `jrpcx_rpc_request_payload_sizes` and `jrpcx_rpc_response_payload_sizes` use only the common labels (without `method`). Method metrics add `method`; `jrpcx_rpc_calls_started` also adds `sourcedapp`; failures add `status_code`, `upstream_related`, and `reason`.
 
 ### Grafana
 

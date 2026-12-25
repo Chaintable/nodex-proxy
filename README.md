@@ -159,7 +159,9 @@ configured `report_interval` elapses (default `5s`). A missing or blank
 `client-id` is reported as `unknown`. `usage` is the aggregated duration in
 milliseconds and is reported as at least `1`.
 `jrpcx_usage_aggregation_keys` reports the current number of aggregation keys
-held in memory, including batches being written. Delivery is best-effort: the
+held in memory, including batches being written, and
+`jrpcx_usage_rejected_requests_total` counts requests skipped when `client-id`
+exceeds 512 bytes or an active window already holds 65,536 keys. Delivery is best-effort: the
 final in-memory batch is sent during graceful shutdown, but data can be lost on
 process crashes or Kafka failures.
 
@@ -243,7 +245,7 @@ Prometheus metrics are exposed at `http://<host>:8664/metrics`.
 | `jrpcx_rpc_http_status_code` | Counter | HTTP status codes |
 | `jrpcx_tls_cert_reload_errors_total` | Counter | Failed reloads of the HTTPS certificate (no labels) |
 
-Common labels include `host`, `target`, `chain_id`, and `chain_version`. Method metrics add `method`; `jrpcx_rpc_calls_started` also adds `sourcedapp`; failures add `status_code`, `upstream_related`, and `reason`.
+Common labels include `host`, `target`, `chain_id`, and `chain_version`. `jrpcx_rpc_request_payload_sizes` and `jrpcx_rpc_response_payload_sizes` use only the common labels (without `method`). Method metrics add `method`; `jrpcx_rpc_calls_started` also adds `sourcedapp`; failures add `status_code`, `upstream_related`, and `reason`.
 
 ## Key Dependencies
 

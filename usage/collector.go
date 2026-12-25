@@ -13,6 +13,8 @@ import (
 
 const (
 	aggregationFlushThreshold = 10_000
+	maxActiveAggregationKeys  = 65_536
+	maxClientIDBytes          = 512
 	flushTimeout              = 5 * time.Second
 )
 
@@ -23,11 +25,13 @@ type Producer interface {
 }
 
 type collectorOptions struct {
-	interval       time.Duration
-	timeout        time.Duration
-	flushThreshold int
-	now            func() time.Time
-	newID          func() string
+	interval         time.Duration
+	timeout          time.Duration
+	flushThreshold   int
+	maxActiveKeys    int
+	maxClientIDBytes int
+	now              func() time.Time
+	newID            func() string
 }
 
 // Collector accumulates leafage read duration by client ID. A snapshot is
@@ -38,24 +42,31 @@ type Collector struct {
 	options  collectorOptions
 
 	mu       sync.Mutex
-	active   map[string]time.Duration
+	active   map[string]*time.Duration
 	closed   bool
 	stop     chan struct{}
 	flushNow chan struct{}
 	loopDone chan struct{}
 
-	closeOnce sync.Once
-	closeErr  error
+	closeMu          sync.Mutex
+	stopOnce         sync.Once
+	finalFlushed     bool
+	finalWriteErr    error
+	producerCloseCh  chan error
+	producerClosed   bool
+	producerCloseErr error
 }
 
 // NewCollector starts a usage collector with the configured report interval.
 func NewCollector(producer Producer, reportInterval time.Duration) *Collector {
 	return newCollector(producer, collectorOptions{
-		interval:       reportInterval,
-		timeout:        flushTimeout,
-		flushThreshold: aggregationFlushThreshold,
-		now:            time.Now,
-		newID:          uuid.NewString,
+		interval:         reportInterval,
+		timeout:          flushTimeout,
+		flushThreshold:   aggregationFlushThreshold,
+		maxActiveKeys:    maxActiveAggregationKeys,
+		maxClientIDBytes: maxClientIDBytes,
+		now:              time.Now,
+		newID:            uuid.NewString,
 	})
 }
 
@@ -72,6 +83,12 @@ func newCollector(producer Producer, options collectorOptions) *Collector {
 	if options.flushThreshold <= 0 {
 		options.flushThreshold = aggregationFlushThreshold
 	}
+	if options.maxActiveKeys <= 0 {
+		options.maxActiveKeys = maxActiveAggregationKeys
+	}
+	if options.maxClientIDBytes <= 0 {
+		options.maxClientIDBytes = maxClientIDBytes
+	}
 	if options.now == nil {
 		options.now = time.Now
 	}
@@ -82,7 +99,7 @@ func newCollector(producer Producer, options collectorOptions) *Collector {
 	c := &Collector{
 		producer: producer,
 		options:  options,
-		active:   make(map[string]time.Duration),
+		active:   make(map[string]*time.Duration),
 		stop:     make(chan struct{}),
 		flushNow: make(chan struct{}, 1),
 		loopDone: make(chan struct{}),
@@ -96,14 +113,12 @@ func (c *Collector) Record(clientID string, duration time.Duration) {
 	if duration < 0 {
 		return
 	}
-	rawClientID := clientID
-	clientID = strings.TrimSpace(rawClientID)
-	if clientID == "" {
+	clientID = strings.TrimSpace(clientID)
+	if clientID == "" || clientID == UnknownClientID {
 		clientID = UnknownClientID
-	} else if len(clientID) != len(rawClientID) {
-		// TrimSpace may retain the original header's backing storage. Clone the
-		// trimmed value so the map only owns the actual client ID bytes.
-		clientID = strings.Clone(clientID)
+	} else if len(clientID) > c.options.maxClientIDBytes {
+		rejectedRequestsTotal.WithLabelValues("oversized_client_id").Inc()
+		return
 	}
 
 	c.mu.Lock()
@@ -112,11 +127,24 @@ func (c *Collector) Record(clientID string, duration time.Duration) {
 		return
 	}
 	if accumulated, ok := c.active[clientID]; ok {
-		c.active[clientID] = accumulated + duration
+		*accumulated += duration
 		c.mu.Unlock()
 		return
 	}
-	c.active[clientID] = duration
+	if len(c.active) >= c.options.maxActiveKeys {
+		c.mu.Unlock()
+		rejectedRequestsTotal.WithLabelValues("active_key_limit").Inc()
+		return
+	}
+	if clientID != UnknownClientID {
+		// Clone brand-new keys so c.active never retains backing memory from a
+		// larger header buffer. Updates mutate *time.Duration in place without
+		// rewriting the map key slot.
+		clientID = strings.Clone(clientID)
+	}
+	accumulated := new(time.Duration)
+	*accumulated = duration
+	c.active[clientID] = accumulated
 	keyCount := len(c.active)
 	aggregationKeys.Inc()
 	shouldFlush := keyCount >= c.options.flushThreshold
@@ -151,7 +179,7 @@ func (c *Collector) run() {
 	}
 }
 
-func (c *Collector) snapshot(closeCollector bool) map[string]time.Duration {
+func (c *Collector) snapshot(closeCollector bool) map[string]*time.Duration {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if closeCollector {
@@ -161,7 +189,7 @@ func (c *Collector) snapshot(closeCollector bool) map[string]time.Duration {
 		return nil
 	}
 	snapshot := c.active
-	c.active = make(map[string]time.Duration)
+	c.active = make(map[string]*time.Duration)
 	return snapshot
 }
 
@@ -169,11 +197,10 @@ func (c *Collector) flush(ctx context.Context) error {
 	return c.writeSnapshot(ctx, c.snapshot(false))
 }
 
-func (c *Collector) writeSnapshot(ctx context.Context, snapshot map[string]time.Duration) error {
+func (c *Collector) writeSnapshot(ctx context.Context, snapshot map[string]*time.Duration) error {
 	if len(snapshot) == 0 {
 		return nil
 	}
-	defer aggregationKeys.Sub(float64(len(snapshot)))
 
 	timestamp := c.options.now().UnixMilli()
 	records := make([]Record, 0, len(snapshot))
@@ -193,6 +220,7 @@ func (c *Collector) writeSnapshot(ctx context.Context, snapshot map[string]time.
 	}
 
 	err := c.producer.Write(ctx, records)
+	aggregationKeys.Sub(float64(len(snapshot)))
 	if err != nil {
 		flushTotal.WithLabelValues("failed").Inc()
 		recordsTotal.WithLabelValues("dropped").Add(float64(len(records)))
@@ -206,40 +234,63 @@ func (c *Collector) writeSnapshot(ctx context.Context, snapshot map[string]time.
 	return nil
 }
 
-// Close stops periodic flushing, writes the final snapshot, and closes the
-// producer. Records may be lost if the supplied context expires or Kafka is
-// unavailable, as usage delivery is intentionally best-effort.
+// Close stops periodic flushing, writes the final snapshot at most once, and
+// closes the producer. Records may be lost if ctx expires during the final
+// write or Kafka is unavailable, as usage delivery is intentionally best-effort;
+// retrying Close after an earlier timeout finishes any remaining shutdown work
+// without re-sending an already attempted batch with duplicate record IDs.
 func (c *Collector) Close(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	c.closeOnce.Do(func() {
-		c.mu.Lock()
-		c.closed = true
-		c.mu.Unlock()
+	c.closeMu.Lock()
+	defer c.closeMu.Unlock()
+
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+	c.stopOnce.Do(func() {
 		close(c.stop)
-		select {
-		case <-c.loopDone:
-		case <-ctx.Done():
-			c.closeErr = ctx.Err()
-			return
+	})
+
+	select {
+	case <-c.loopDone:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	if !c.finalFlushed {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		snapshot := c.snapshot(true)
-		writeErr := c.writeSnapshot(ctx, snapshot)
-		closeErr := c.closeProducer(ctx)
-		c.closeErr = errors.Join(writeErr, closeErr)
-	})
-	return c.closeErr
+		c.finalFlushed = true
+		c.finalWriteErr = c.writeSnapshot(ctx, snapshot)
+		if c.finalWriteErr != nil && ctx.Err() != nil {
+			return c.finalWriteErr
+		}
+	}
+
+	closeErr := c.closeProducer(ctx)
+	return errors.Join(c.finalWriteErr, closeErr)
 }
 
 func (c *Collector) closeProducer(ctx context.Context) error {
-	closed := make(chan error, 1)
-	go func() {
-		closed <- c.producer.Close()
-	}()
+	if c.producerClosed {
+		return c.producerCloseErr
+	}
+	if c.producerCloseCh == nil {
+		ch := make(chan error, 1)
+		c.producerCloseCh = ch
+		go func() {
+			ch <- c.producer.Close()
+		}()
+	}
 
 	select {
-	case err := <-closed:
+	case err := <-c.producerCloseCh:
+		c.producerClosed = true
+		c.producerCloseErr = err
 		return err
 	case <-ctx.Done():
 		return ctx.Err()

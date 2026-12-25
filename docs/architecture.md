@@ -175,7 +175,7 @@ These endpoints mutate routing state and have no authentication, so `admin_liste
 
 Metrics are exposed at `http://<host>:<metric_listen>/metrics`.
 
-Common metric labels are `host`, `target`, `chain_id`, and `chain_version`. Method metrics add `method`; `jrpcx_rpc_calls_started` adds `sourcedapp`; failed call metrics add `status_code`, `upstream_related`, and `reason`.
+Common metric labels are `host`, `target`, `chain_id`, and `chain_version`. `jrpcx_rpc_request_payload_sizes` and `jrpcx_rpc_response_payload_sizes` use only the common labels (without `method`). Method metrics add `method`; `jrpcx_rpc_calls_started` adds `sourcedapp`; failed call metrics add `status_code`, `upstream_related`, and `reason`.
 
 Request logs use the request context, including source headers such as `x-dbk-biz`, `x-dbk-source-host`, `x-dbk-source`, `x-dbk-env`, and `x-dbk-server-version`.
 

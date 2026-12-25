@@ -52,13 +52,20 @@ var (
 // objects are in use, and must copy (see OwnRequests) anything that outlives
 // the request or must survive a body rewrite.
 func ParseRequest(r *protocol.Request) ([]byte, []*RequestObject, int, error) {
+	return ParseRequestInto(r, nil)
+}
+
+// ParseRequestInto uses slot for a borrowed single request. The result is
+// valid until the request body changes or slot is reused. A nil slot gives
+// the result its own storage, as in ParseRequest.
+func ParseRequestInto(r *protocol.Request, slot *SingleRequestSlot) ([]byte, []*RequestObject, int, error) {
 	body, err := r.BodyE()
 	if err != nil {
 		return nil, nil, 0, ErrReadBody
 	}
 
 	size := len(body)
-	if reqs, ok := parseRequestBorrowed(body); ok {
+	if reqs, ok := parseRequestBorrowedInto(body, slot); ok {
 		return body, reqs, size, nil
 	}
 	return parseRequestDecoded(body)
@@ -86,9 +93,8 @@ func parseRequestDecoded(body []byte) ([]byte, []*RequestObject, int, error) {
 	return body, reqs, size, nil
 }
 
-// singleRequest lets the common one-object request share one allocation with
-// the slice that holds it.
-type singleRequest struct {
+// SingleRequestSlot stores one request and the slice that holds it.
+type SingleRequestSlot struct {
 	req  RequestObject
 	reqs [1]*RequestObject
 }
@@ -101,6 +107,10 @@ type singleRequest struct {
 // so both paths agree. sonic.Valid does not check escape sequences, which is
 // why any backslash also falls back.
 func parseRequestBorrowed(body []byte) ([]*RequestObject, bool) {
+	return parseRequestBorrowedInto(body, nil)
+}
+
+func parseRequestBorrowedInto(body []byte, single *SingleRequestSlot) ([]*RequestObject, bool) {
 	if bytes.IndexByte(body, '\\') >= 0 || !sonic.Valid(body) {
 		return nil, false
 	}
@@ -111,7 +121,11 @@ func parseRequestBorrowed(body []byte) ([]*RequestObject, bool) {
 	}
 	switch s[i] {
 	case '{':
-		single := &singleRequest{}
+		if single == nil {
+			single = new(SingleRequestSlot)
+		} else {
+			*single = SingleRequestSlot{}
+		}
 		if !scanRequestObject(s, body, i, &single.req) {
 			return nil, false
 		}

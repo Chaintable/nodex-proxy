@@ -5,13 +5,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Chaintable/nodex-proxy/lb/jsonrpc/metrics"
 	"github.com/Chaintable/nodex-proxy/types"
 	"github.com/cloudwego/hertz/pkg/app"
 )
 
 func BenchmarkUpdatePostProcessorMetricsHertz(b *testing.B) {
-	// An oversized host is never cached: the path every new tuple takes once the
-	// handle cache is full.
 	for _, tc := range []struct {
 		name  string
 		batch bool
@@ -19,7 +18,8 @@ func BenchmarkUpdatePostProcessorMetricsHertz(b *testing.B) {
 	}{
 		{"single", false, "bench.local"},
 		{"batch", true, "bench.local"},
-		{"uncached", false, types.ProcessorHost(strings.Repeat("h", 1100))},
+		// Oversized hosts are folded to cached "other" at the processor boundary.
+		{"folded_oversized_host", false, types.ProcessorHost(strings.Repeat("h", 1100))},
 	} {
 		batch := tc.batch
 		b.Run(tc.name, func(b *testing.B) {
@@ -39,4 +39,25 @@ func BenchmarkUpdatePostProcessorMetricsHertz(b *testing.B) {
 			}
 		})
 	}
+
+	// Direct uncached fallback benchmark: >1024B total label length bypasses the
+	// handle cache in lb/jsonrpc/metrics/bound.go without polluting global caches.
+	b.Run("uncached_fallback", func(b *testing.B) {
+		m := metrics.NewCommonLabelMetrics(types.ProcessorHost(strings.Repeat("h", 1100)), "native", "1", "v1")
+		record := func() {
+			bound := m.ForMethod("contractMultiCall")
+			bound.IncrTotalJRPCRequest()
+			bound.IncrHTTPStatusCode(200)
+			bound.ObCallsTime(time.Millisecond)
+			bound.IncrCallsFinished()
+			bound.ObRequestPayloadSizes(40000)
+			bound.ObResponsePayloadSizes(42)
+		}
+		record()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			record()
+		}
+	})
 }

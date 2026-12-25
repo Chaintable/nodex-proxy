@@ -15,6 +15,12 @@ var (
 		Name:      "records_total",
 		Help:      "Number of aggregated usage records by delivery result.",
 	}, []string{"status"})
+	rejectedRequestsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "jrpcx",
+		Subsystem: "usage",
+		Name:      "rejected_requests_total",
+		Help:      "Number of individual RPC usage records rejected before aggregation.",
+	}, []string{"reason"})
 	aggregationKeys = prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace: "jrpcx",
 		Subsystem: "usage",
@@ -24,5 +30,5 @@ var (
 )
 
 func init() {
-	prometheus.MustRegister(flushTotal, recordsTotal, aggregationKeys)
+	prometheus.MustRegister(flushTotal, recordsTotal, rejectedRequestsTotal, aggregationKeys)
 }

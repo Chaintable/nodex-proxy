@@ -2,7 +2,12 @@ package random
 
 import (
 	"context"
+	crand "crypto/rand"
 	"fmt"
+	"math"
+	"math/big"
+	mrand "math/rand"
+	"reflect"
 	"slices"
 	"sort"
 	"sync"
@@ -22,19 +27,29 @@ type Random struct {
 	nativeNodes     map[string][]*lbnode.Node
 	chainHeight     map[string]*hexutil.Big
 	pickNodeFunc    utils.PickNodesFunc
+	defaultPicker   bool
 	GatewayStrategy jsonrpc.GatewayStrategy
 	lock            sync.RWMutex
 }
 
 func New(pickNodeFunc utils.PickNodesFunc, gatewayStrategy jsonrpc.GatewayStrategy) *Random {
+	if pickNodeFunc == nil {
+		pickNodeFunc = utils.PickNodes
+	}
 	return &Random{
 		archiveNodes:    make(map[string][]*lbnode.Node),
 		stateNodes:      make(map[string][]*lbnode.Node),
 		nativeNodes:     make(map[string][]*lbnode.Node),
 		chainHeight:     make(map[string]*hexutil.Big),
 		pickNodeFunc:    pickNodeFunc,
+		defaultPicker:   reflect.ValueOf(pickNodeFunc).Pointer() == reflect.ValueOf(utils.PickNodes).Pointer(),
 		GatewayStrategy: gatewayStrategy,
 	}
+}
+
+// UsesDefaultPicker reports whether r invokes utils.PickNodes directly.
+func (r *Random) UsesDefaultPicker() bool {
+	return r != nil && r.defaultPicker
 }
 
 func (r *Random) GetNode(ctx *types.RequestContext, requestKey string) (*lbnode.Node, error) {
@@ -47,7 +62,14 @@ func (r *Random) GetNode(ctx *types.RequestContext, requestKey string) (*lbnode.
 	nativeNodes := r.nativeNodes[chainId]
 	forceNative := requestKey == "native"
 
-	nodes := r.pickNodeFunc(ctx.GetBlockContext, r.chainHeight[chainId], archiveNodes, stateNodes, nativeNodes, ctx.Archive, forceNative)
+	// The direct call lets escape analysis prove the lazy getter stays on
+	// the stack. Custom pickers can retain it and need the indirect call.
+	var nodes []*lbnode.Node
+	if r.defaultPicker {
+		nodes = utils.PickNodes(ctx.GetBlockContext, r.chainHeight[chainId], archiveNodes, stateNodes, nativeNodes, ctx.Archive, forceNative)
+	} else {
+		nodes = r.pickNodeFunc(ctx.GetBlockContext, r.chainHeight[chainId], archiveNodes, stateNodes, nativeNodes, ctx.Archive, forceNative)
+	}
 	if len(nodes) == 0 {
 		log.Warn(fmt.Sprintf("No nodes available after picking for chain %s: archive_nodes=%d, state_nodes=%d, archive_mode=%v, chain_height=%v",
 			chainId, len(archiveNodes), len(stateNodes), ctx.Archive, r.chainHeight[chainId]))
@@ -70,44 +92,93 @@ func (r *Random) GetNode(ctx *types.RequestContext, requestKey string) (*lbnode.
 	if r.GatewayStrategy != nil {
 		weights = r.GatewayStrategy.ChainWeights(chainId)
 	}
-	// Read-only lookup with a default: weights is the gateway's shared
-	// published map, so it must never be written here — concurrent writes
-	// would crash the process.
-	nodeWeight := func(key string) int {
-		if weight, exists := weights[key]; exists {
-			return weight
+	if node := selectWeightedNode(nodes, weights); node != nil {
+		// Shared node: identity fields are immutable and callers only
+		// read them, so no per-request copy is needed.
+		return node, nil
+	}
+
+	log.Warn(fmt.Sprintf("Weight sum is zero for chain %s: nodes_count=%d, weights_count=%d",
+		chainId, len(nodes), len(weights)))
+	return nil, utils.NewNoAvailableNodeError(chainId, "weight sum is zero, all nodes have zero weight")
+}
+
+// resolveNodeWeight performs a read-only lookup into the gateway's shared
+// published weights map (which must never be mutated by callers).
+func resolveNodeWeight(weights map[string]int, key string) int64 {
+	if weight, exists := weights[key]; exists {
+		if weight <= 0 {
+			return 0
 		}
-		return types.DefaultWeight
+		return int64(weight)
 	}
+	return int64(types.DefaultWeight)
+}
 
-	weightSum := 0
+func selectWeightedNode(nodes []*lbnode.Node, weights map[string]int) *lbnode.Node {
+	var totalWeight int64
 	for _, node := range nodes {
-		weightSum += nodeWeight(node.Key())
+		w := resolveNodeWeight(weights, node.Key())
+		if w == 0 {
+			continue
+		}
+		if w > math.MaxInt64-totalWeight {
+			return selectWeightedNodeBig(nodes, weights)
+		}
+		totalWeight += w
+	}
+	if totalWeight <= 0 {
+		return nil
 	}
 
-	if weightSum == 0 {
-		log.Warn(fmt.Sprintf("Weight sum is zero for chain %s: nodes_count=%d, weights_count=%d",
-			chainId, len(nodes), len(weights)))
-		return nil, utils.NewNoAvailableNodeError(chainId, "weight sum is zero, all nodes have zero weight")
-	}
-
-	// targetWeight is uniform in [0, weightSum); node i owns the half-open
+	// targetWeight is uniform in [0, totalWeight); node i owns the half-open
 	// range [prefix, prefix+weight), so zero-weight nodes are never picked.
-	targetWeight := utils.RangeRandom(0, int64(weightSum))
-	curWeight := 0
+	targetWeight := utils.RangeRandom(0, totalWeight)
+	var curWeight int64
 	for _, node := range nodes {
-		curWeight += nodeWeight(node.Key())
-		if int64(curWeight) > targetWeight {
-			// Shared node: identity fields are immutable and callers only
-			// read them, so no per-request copy is needed.
-			return node, nil
+		w := resolveNodeWeight(weights, node.Key())
+		if w == 0 {
+			continue
+		}
+		curWeight += w
+		if curWeight > targetWeight {
+			return node
 		}
 	}
+	return nil
+}
 
-	// This should never happen, but handle it gracefully
-	log.Warn(fmt.Sprintf("Failed to select node after weight calculation for chain %s: nodes_count=%d, weight_sum=%d, target_weight=%d",
-		chainId, len(nodes), weightSum, targetWeight))
-	return nil, utils.NewNoAvailableNodeError(chainId, "failed to select node after weight calculation")
+func selectWeightedNodeBig(nodes []*lbnode.Node, weights map[string]int) *lbnode.Node {
+	total := new(big.Int)
+	var wBig big.Int
+	for _, node := range nodes {
+		w := resolveNodeWeight(weights, node.Key())
+		if w <= 0 {
+			continue
+		}
+		wBig.SetInt64(w)
+		total.Add(total, &wBig)
+	}
+	if total.Sign() <= 0 {
+		return nil
+	}
+	target, err := crand.Int(crand.Reader, total)
+	if err != nil {
+		target = new(big.Int).Rand(mrand.New(mrand.NewSource(mrand.Int63())), total)
+	}
+	cur := new(big.Int)
+	for _, node := range nodes {
+		w := resolveNodeWeight(weights, node.Key())
+		if w <= 0 {
+			continue
+		}
+		wBig.SetInt64(w)
+		cur.Add(cur, &wBig)
+		if cur.Cmp(target) > 0 {
+			return node
+		}
+	}
+	return nil
 }
 
 func (r *Random) UpsertNode(_ context.Context, chainId string, role discovery.NodeType, node *lbnode.Node) error {
@@ -131,43 +202,19 @@ func (r *Random) RemoveNode(_ context.Context, chainId string, role discovery.No
 	r.lock.Lock()
 	defer r.lock.Unlock()
 
+	pool := r.stateNodes
 	if node.Source() == "native" {
-		nodes, exists := r.nativeNodes[chainId]
-		if !exists {
-			return nil
-		}
-		for i, existingNode := range nodes {
-			if existingNode.Key() == node.Key() {
-				r.nativeNodes[chainId] = append(nodes[:i], nodes[i+1:]...)
-				return nil
-			}
-		}
-		return nil
+		pool = r.nativeNodes
+	} else if role == discovery.NodeTypeArchive {
+		pool = r.archiveNodes
 	}
-
-	if role == discovery.NodeTypeArchive {
-		nodes, exists := r.archiveNodes[chainId]
-		if !exists {
-			return nil
-		}
-
-		for i, existingNode := range nodes {
-			if existingNode.Key() == node.Key() {
-				r.archiveNodes[chainId] = append(nodes[:i], nodes[i+1:]...)
-				return nil
-			}
-		}
-	} else {
-		nodes, exists := r.stateNodes[chainId]
-		if !exists {
-			return nil
-		}
-
-		for i, existingNode := range nodes {
-			if existingNode.Key() == node.Key() {
-				r.stateNodes[chainId] = append(nodes[:i], nodes[i+1:]...)
-				return nil
-			}
+	nodes := pool[chainId]
+	for i, existing := range nodes {
+		if existing.Key() == node.Key() {
+			// Clear the vacated slot so a deleted node cannot pin its
+			// client generation through the backing array.
+			pool[chainId] = slices.Delete(nodes, i, i+1)
+			break
 		}
 	}
 	return nil
@@ -183,6 +230,23 @@ func (r *Random) UpdateChainHeight(_ context.Context, chainId string, chainHeigh
 
 func (r *Random) String() string {
 	return "Random"
+}
+
+// HasChain distinguishes a discovered but empty pool from an arbitrary ID.
+func (r *Random) HasChain(chainId string) bool {
+	r.lock.RLock()
+	defer r.lock.RUnlock()
+	if _, ok := r.stateNodes[chainId]; ok {
+		return true
+	}
+	if _, ok := r.archiveNodes[chainId]; ok {
+		return true
+	}
+	if _, ok := r.nativeNodes[chainId]; ok {
+		return true
+	}
+	_, ok := r.chainHeight[chainId]
+	return ok
 }
 
 func (r *Random) GetAllNodes(chainId string) ([]*lbnode.Node, bool) {

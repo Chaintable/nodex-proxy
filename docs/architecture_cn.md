@@ -175,7 +175,7 @@ discoverer 读取并监听配置的 prefix。以下 key 后缀会被解释成运
 
 metrics 暴露在 `http://<host>:<metric_listen>/metrics`。
 
-通用指标标签为 `host`、`target`、`chain_id` 和 `chain_version`。按方法统计的指标增加 `method`；`jrpcx_rpc_calls_started` 增加 `sourcedapp`；失败指标增加 `status_code`、`upstream_related` 和 `reason`。
+通用指标标签为 `host`、`target`、`chain_id` 和 `chain_version`。`jrpcx_rpc_request_payload_sizes` 和 `jrpcx_rpc_response_payload_sizes` 仅使用通用标签（不含 `method`）。按方法统计的指标增加 `method`；`jrpcx_rpc_calls_started` 增加 `sourcedapp`；失败指标增加 `status_code`、`upstream_related` 和 `reason`。
 
 请求日志使用 `RequestContext`，包括 `x-dbk-biz`、`x-dbk-source-host`、`x-dbk-source`、`x-dbk-env`、`x-dbk-server-version` 等来源 header。
 

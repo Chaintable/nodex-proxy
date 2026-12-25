@@ -178,11 +178,11 @@ func (k *methodMetricKey) batchDuration() prometheus.Observer {
 }
 
 func (k *methodMetricKey) requestSize() prometheus.Observer {
-	return requestPayloadSizes.WithLabelValues(k.host, k.target, k.chainID, k.chainVersion, string(k.method))
+	return requestPayloadSizes.WithLabelValues(k.host, k.target, k.chainID, k.chainVersion)
 }
 
 func (k *methodMetricKey) responseSize() prometheus.Observer {
-	return responsePayloadSizes.WithLabelValues(k.host, k.target, k.chainID, k.chainVersion, string(k.method))
+	return responsePayloadSizes.WithLabelValues(k.host, k.target, k.chainID, k.chainVersion)
 }
 
 func (k *methodMetricKey) httpStatus(statusCode int) prometheus.Counter {

@@ -120,14 +120,14 @@ var (
 		Name:      "request_payload_sizes",
 		Help:      "Histogram of RPC request payload sizes",
 		Buckets:   []float64{10, 50, 100, 500, 1_000, 5_000, 10_000, 100_000, 1_000_000},
-	}, methodCommonLabelNames)
+	}, commonLabelNames)
 	responsePayloadSizes = promauto.NewHistogramVec(stdprome.HistogramOpts{
 		Namespace: promNamespace,
 		Subsystem: promSubsystem,
 		Name:      "response_payload_sizes",
 		Help:      "Histogram of RPC response payload sizes",
 		Buckets:   []float64{10, 50, 100, 500, 1_000, 5_000, 10_000, 100_000, 1_000_000},
-	}, methodCommonLabelNames)
+	}, commonLabelNames)
 	httpStatusCode = promauto.NewCounterVec(stdprome.CounterOpts{
 		Namespace: promNamespace,
 		Subsystem: promSubsystem,

@@ -49,6 +49,7 @@ type LoadBalancer struct {
 	chainVersionRouter  *ChainVersionRouter
 	nodeGens            *nodeGenerations
 	archiveHashCache    *archiveHashCache
+	builtIn             builtInHandlers
 }
 
 const (
@@ -92,7 +93,7 @@ func NewLoadBalancer(ctx context.Context, config types.Config,
 		maxWaitTime = time.Duration(config.NodeHealthCheckMaxWait) * time.Second
 	}
 
-	return &LoadBalancer{
+	lb := &LoadBalancer{
 		ctx:                 ctx,
 		Config:              config,
 		HeightMap:           heightMap,
@@ -112,6 +113,8 @@ func NewLoadBalancer(ctx context.Context, config types.Config,
 		nodeGens:            newNodeGenerations(),
 		archiveHashCache:    newArchiveHashCache(config.ArchiveHashCacheSize),
 	}
+	lb.rememberHandlers(nodeSelector)
+	return lb
 }
 
 func (lb *LoadBalancer) BackgroundRefreshNode() {
@@ -382,7 +385,15 @@ func ParseBaseChainID(chainID string) (int64, bool) {
 
 // func (lb *LoadBalancer) ServeHTTP(w http.ResponseWriter, r *http.Request, chainID string) {
 func (lb *LoadBalancer) ServeHTTP(ctx context.Context, c *app.RequestContext, chainID string) {
-	requestContext := lb.generateRequestContext(ctx, &c.Request)
+	var requestContext *types.RequestContext
+	if lb.canPoolWorkspace() {
+		ws := workspaces.Get().(*requestWorkspace)
+		defer ws.release()
+		initRequestContext(&ws.rc, &c.Request)
+		requestContext = lb.parseRequestContext(&ws.rc, &c.Request, &ws.one, ws.parseBlockFn)
+	} else {
+		requestContext = lb.generateRequestContext(ctx, &c.Request)
+	}
 	if requestContext.Error != nil {
 		if len(requestContext.BatchResponseBody) > 0 {
 			c.JSON(consts.StatusOK, requestContext.BatchResponseBody)
@@ -411,10 +422,14 @@ func (lb *LoadBalancer) ServeHTTP(ctx context.Context, c *app.RequestContext, ch
 		return
 	}
 
-	var effectiveChainID string
+	var (
+		effectiveChainID        string
+		resolvedByVersionRouter bool
+	)
 	if chainUUID == "" {
 		effectiveChainID = lb.chainVersionRouter.Resolve(baseChainID)
-		if effectiveChainID != baseChainID && log.DebugEnabled() {
+		resolvedByVersionRouter = effectiveChainID != baseChainID
+		if resolvedByVersionRouter && log.DebugEnabled() {
 			log.Debug("chain version override applied",
 				log.Any("chain_id", baseChainID),
 				log.Any("target_chain_id", effectiveChainID))
@@ -426,10 +441,16 @@ func (lb *LoadBalancer) ServeHTTP(ctx context.Context, c *app.RequestContext, ch
 	requestContext.BaseChainId = baseChainID
 	requestContext.ChainUUID = chainUUID
 	requestContext.ChainId = effectiveChainID
+	requestContext.UnknownChain = !resolvedByVersionRouter && !lb.hasKnownChain(baseChainID, effectiveChainID)
 
 	// Pre-processors and Post-processors
 	lb.preProcessorsHertz.Call(c, requestContext)
-	defer lb.postProcessorsHertz.Call(c, requestContext)
+	defer func() {
+		if r := recover(); r != nil {
+			panic(r)
+		}
+		lb.postProcessorsHertz.Call(c, requestContext)
+	}()
 	// If response is already set by pre-processors, return directly
 	if len(c.Response.Body()) != 0 {
 		if partialPlan != nil {
@@ -804,9 +825,21 @@ func (lb *LoadBalancer) parseRPCErrorCodes(responseBody []byte, requestContext *
 }
 
 func (lb *LoadBalancer) generateRequestContext(ctx context.Context, request *protocol.Request) *types.RequestContext {
-	requestContext := lb.beforeProcess(ctx, request)
+	rc := lb.parseRequestContext(lb.beforeProcess(ctx, request), request, nil, nil)
+	// Unpooled callers (custom pickers or processors) may retain RequestContext
+	// or its lazy BlockContext getter beyond the Hertz request lifecycle, where
+	// MaxKeepBodySize reuses the underlying request body buffer.
+	if len(rc.RawRequestBody) > 0 {
+		rc.RawRequestBody = bytes.Clone(rc.RawRequestBody)
+	}
+	if len(rc.RequestBody) > 0 {
+		ejrpc.OwnRequests(rc.RequestBody)
+	}
+	return rc
+}
 
-	requestContext.RawRequestBody, requestContext.RequestBody, requestContext.RequestBodySize, requestContext.Error = ejrpc.ParseRequest(request)
+func (lb *LoadBalancer) parseRequestContext(requestContext *types.RequestContext, request *protocol.Request, slot *ejrpc.SingleRequestSlot, parseBlock func() *types.BlockContext) *types.RequestContext {
+	requestContext.RawRequestBody, requestContext.RequestBody, requestContext.RequestBodySize, requestContext.Error = ejrpc.ParseRequestInto(request, slot)
 	if requestContext.Error != nil {
 		if errors.Is(requestContext.Error, ejrpc.ErrParseBatch) {
 			if rawBody, bodyErr := request.BodyE(); bodyErr == nil && ejrpc.IsBatch(rawBody) && stdjson.Valid(rawBody) {
@@ -866,14 +899,23 @@ func (lb *LoadBalancer) generateRequestContext(ctx context.Context, request *pro
 	// Defer params parsing until a node selector actually needs the block
 	// context; requests that short-circuit in preprocessors or hit chains
 	// without a state/archive split skip it entirely.
-	requestBody := requestContext.RequestBody
-	requestContext.SetBlockContextFn(func() *types.BlockContext {
-		return lb.ParseBlockContext(requestBody)
-	})
+	if parseBlock == nil {
+		requestBody := requestContext.RequestBody
+		parseBlock = func() *types.BlockContext {
+			return lb.ParseBlockContext(requestBody)
+		}
+	}
+	requestContext.SetBlockContextFn(parseBlock)
 	return requestContext
 }
 
 func (lb *LoadBalancer) beforeProcess(ctx context.Context, request *protocol.Request) *types.RequestContext {
+	rc := new(types.RequestContext)
+	initRequestContext(rc, request)
+	return rc
+}
+
+func initRequestContext(rc *types.RequestContext, request *protocol.Request) {
 	sourceBiz := ownSourceHeader(request.Header.Peek(DBKBiz))
 	sourceHost := ownSourceHeader(request.Header.Peek(DBKSourceHost))
 	sourceIP := ownSourceHeader(request.Header.Peek(DBKSource))
@@ -882,7 +924,7 @@ func (lb *LoadBalancer) beforeProcess(ctx context.Context, request *protocol.Req
 	useArchive := bytes.Equal(bytes.TrimSpace(request.Header.Peek(NodexNodeType)), []byte("archive"))
 
 	// TODO: add some general metrics
-	return &types.RequestContext{
+	*rc = types.RequestContext{
 		SourceBiz:           sourceBiz,
 		SourceHost:          sourceHost,
 		SourceIP:            sourceIP,

@@ -66,7 +66,7 @@ proxy_config:                  # 代理配置（详见 config.example.yaml）
 经过 `usage.report_interval`（默认 `5s`）时写入 `usage.kafka_topic`。缺失或空白的
 客户端 ID 记为 `unknown`；`usage` 是聚合耗时的毫秒数，最小为 `1`。
 `jrpcx_usage_aggregation_keys` 指标记录当前内存聚合键数量，包括正在写入 Kafka 的
-批次。用量发送采用 best-effort 语义：优雅退出时会发送最后一批数据，但进程崩溃或
+批次；`jrpcx_usage_rejected_requests_total` 记录 `client-id` 超过 512 字节或单个窗口活跃键达到 65,536 上限时跳过的请求数。用量发送采用 best-effort 语义：优雅退出时会发送最后一批数据，但进程崩溃或
 Kafka 异常时允许丢失。Topic 需要提前创建。
 
 ### CLI 参数
@@ -360,14 +360,14 @@ spec:
               memory: "1Gi"
           livenessProbe:
             httpGet:
-              path: /metrics
-              port: metrics
+              path: /status
+              port: rpc
             initialDelaySeconds: 10
             periodSeconds: 15
           readinessProbe:
             httpGet:
-              path: /metrics
-              port: metrics
+              path: /status
+              port: rpc
             initialDelaySeconds: 5
             periodSeconds: 10
           volumeMounts:
@@ -497,7 +497,7 @@ scrape_configs:
 | `jrpcx_rpc_http_status_code` | Counter | HTTP 状态码 |
 | `jrpcx_tls_cert_reload_errors_total` | Counter | HTTPS 证书重新读取失败次数（无标签） |
 
-通用标签：`host`、`target`、`chain_id`、`chain_version`。按方法统计的指标会增加 `method`；`jrpcx_rpc_calls_started` 还会增加 `sourcedapp`；失败指标会增加 `status_code`、`upstream_related` 和 `reason`。
+通用标签：`host`、`target`、`chain_id`、`chain_version`。`jrpcx_rpc_request_payload_sizes` 和 `jrpcx_rpc_response_payload_sizes` 仅使用通用标签（不含 `method`）。按方法统计的指标会增加 `method`；`jrpcx_rpc_calls_started` 还会增加 `sourcedapp`；失败指标会增加 `status_code`、`upstream_related` 和 `reason`。
 
 ### Grafana
 

@@ -96,6 +96,13 @@ func (m *mirrorMap) DeleteChainMirrors(chainId string) {
 	delete(m.mirrors, chainId)
 }
 
+func (m *mirrorMap) HasChain(chainId string) bool {
+	m.RLock()
+	defer m.RUnlock()
+
+	return len(m.mirrors[chainId]) > 0
+}
+
 func (m *mirrorMap) chainHasURLUnlocked(chainId, url string) bool {
 	if url == "" {
 		return false
