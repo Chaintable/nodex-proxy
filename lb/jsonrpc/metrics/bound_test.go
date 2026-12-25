@@ -75,8 +75,8 @@ func recordDirect(host string, method jsonrpc.RPCMethod) {
 	}
 	callsFinished.WithLabelValues(labels(string(method))...).Inc()
 	callsTime.WithLabelValues(labels(string(method))...).Observe(12)
-	requestPayloadSizes.WithLabelValues(labels(string(method))...).Observe(40000)
-	responsePayloadSizes.WithLabelValues(labels(string(method))...).Observe(262144)
+	requestPayloadSizes.WithLabelValues(common...).Observe(40000)
+	responsePayloadSizes.WithLabelValues(common...).Observe(262144)
 }
 
 func TestBoundMetricsPreserveExposition(t *testing.T) {
@@ -154,6 +154,28 @@ func TestBoundMetricsConcurrentColdStart(t *testing.T) {
 			}
 		}
 		require.Equal(t, float64(workers*100), total, family.GetName())
+	}
+}
+
+func TestPayloadSizeHistogramsOmitMethodLabel(t *testing.T) {
+	host := types.ProcessorHost(fmt.Sprintf("payload-dedup-%d", metricTestSequence.Add(1)))
+	common := NewCommonLabelMetrics(host, "native", "1", "v1")
+	for _, method := range []jsonrpc.RPCMethod{"eth_call", "eth_getBalance", "contractMultiCall"} {
+		bound := common.ForMethod(method)
+		bound.ObRequestPayloadSizes(128)
+		bound.ObResponsePayloadSizes(512)
+	}
+
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(requestPayloadSizes, responsePayloadSizes)
+	families := metricSnapshot(t, registry, string(host))
+	require.Len(t, families, 2)
+	for _, family := range families {
+		require.Len(t, family.Metric, 1, "different methods must share one payload-size series for %s", family.GetName())
+		require.Equal(t, uint64(3), family.Metric[0].Histogram.GetSampleCount(), family.GetName())
+		for _, label := range family.Metric[0].Label {
+			require.NotEqual(t, "method", label.GetName(), family.GetName())
+		}
 	}
 }
 

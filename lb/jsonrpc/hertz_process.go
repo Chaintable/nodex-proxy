@@ -54,11 +54,50 @@ func jRPCMethodDeniedHertz(deniedMethods *[]jsonrpc.RPCMethod) types.ProcessorFu
 }
 
 func updatePreprocessorMetricsHertz() types.ProcessorFuncHertz {
+	return updatePreprocessorMetricsHertzWithLimiter(defaultMetricLabelLimiter)
+}
+
+func updatePreprocessorMetricsHertzWithLimiter(limiter *metricLabelLimiter) types.ProcessorFuncHertz {
+	cacheable := limiter == defaultMetricLabelLimiter
 	return func(c *app.RequestContext, processData *types.RequestContext) {
-		chainID, chainVersion := metricChainLabels(processData)
-		m := metrics.NewCommonLabelMetrics(processData.Host, processData.Target, chainID, chainVersion)
-		sourceDapp := c.Request.Header.Get(headerDappKey)
-		m.IncrCallsStarted(processData.Method, sourceDapp)
+		chainID, chainVersion := limiter.normalizeChainLabels(processData)
+		common := limiter.admitCommonTuple(commonTupleKey{
+			host:         limiter.normalizeHost(processData.Host),
+			target:       limiter.normalizeTarget(processData.Target),
+			chainID:      chainID,
+			chainVersion: chainVersion,
+		})
+		normMethod := limiter.normalizeMethod(processData.Method)
+		if cacheable && processData != nil {
+			methodCached := normMethod == processData.Method
+			var rawMethod jsonrpc.RPCMethod
+			if methodCached {
+				rawMethod = normMethod // owned/static storage; never aliases Request.BodyBuffer
+			}
+			processData.MetricCache = types.CachedMetricLabels{
+				Valid:        true,
+				MethodCached: methodCached,
+				UnknownChain: processData.UnknownChain,
+				RawHost:      processData.Host,
+				RawTarget:    processData.Target,
+				RawBaseChain: processData.BaseChainId,
+				RawChainUUID: processData.ChainUUID,
+				RawChainID:   processData.ChainId,
+				RawMethod:    rawMethod,
+				Host:         common.host,
+				Target:       common.target,
+				ChainID:      common.chainID,
+				ChainVersion: common.chainVersion,
+				Method:       normMethod,
+			}
+		}
+		started := limiter.admitStartedTuple(startedTupleKey{
+			commonTupleKey: common,
+			method:         normMethod,
+			sourceDapp:     limiter.normalizeSourceDappBytes(c.Request.Header.Peek(headerDappKey)),
+		})
+		m := metrics.NewCommonLabelMetrics(started.host, started.target, started.chainID, started.chainVersion)
+		m.IncrCallsStarted(started.method, started.sourceDapp)
 	}
 }
 
@@ -165,6 +204,7 @@ func getLatestBlockHertz(heightMap HeightMap) types.ProcessorFuncHertz {
 				processData.RawRequestBody = bytes.Clone(processData.RawRequestBody)
 			}
 			jsonrpc.OwnRequests(processData.RequestBody)
+			processData.Method = jsonrpc.GetLatestBlock
 			c.Request.SetBody(rawBytes)
 			if log.DebugEnabled() {
 				log.Debug("getLatestBlock request rewritten", log.Any("request_body_size", len(rawBytes)))
@@ -213,23 +253,23 @@ func parseJRPCResponseBodyHertz() types.ProcessorFuncHertz {
 		if processData.Error == nil && isValidSuccessWithoutTopLevelError(body) {
 			return
 		}
-
-		rawBody := &jsonrpc.RawResponseObject{}
-		if processData.Error = nJson.Unmarshal(body, rawBody); processData.Error != nil {
+		var raw jsonrpc.RawResponseObject
+		processData.Error = nJson.Unmarshal(body, &raw)
+		if processData.Error != nil {
 			log.Error(
 				"parseJRPCResponseBody error",
 				processData.Error,
-				log.Any("body", body),
+				log.Any("body", bytes.Clone(body[:min(len(body), 1024)])),
 				log.Any("request header", string(c.Response.Header.Header())),
 			)
 			return
 		}
 
 		processData.ResponseBody = &jsonrpc.ResponseObject{
-			Jsonrpc: rawBody.Jsonrpc,
-			Error:   rawBody.Error,
-			Result:  rawBody.Result,
-			ID:      rawBody.ID,
+			Jsonrpc: raw.Jsonrpc,
+			Error:   raw.Error,
+			Result:  raw.Result,
+			ID:      raw.ID,
 		}
 		if processData.ResponseBody.Error != nil {
 			processData.Error = processData.ResponseBody.Error
@@ -275,26 +315,63 @@ func observabilityLogHertz(config types.ObservabilityLogProcessorConfig) types.P
 }
 
 func updatePostProcessorMetricsHertz() types.ProcessorFuncHertz {
+	return updatePostProcessorMetricsHertzWithLimiter(defaultMetricLabelLimiter)
+}
+
+func updatePostProcessorMetricsHertzWithLimiter(limiter *metricLabelLimiter) types.ProcessorFuncHertz {
+	cacheable := limiter == defaultMetricLabelLimiter
 	return func(c *app.RequestContext, processData *types.RequestContext) {
-		chainID, chainVersion := metricChainLabels(processData)
-		m := metrics.NewCommonLabelMetrics(processData.Host, processData.Target, chainID, chainVersion)
-		responseDuration := time.Since(processData.Start)
-		method := processData.Method
-		if processData.IsBatch {
-			method = ""
+		var common commonTupleKey
+		useCommonCache := false
+		if cacheable && processData != nil {
+			mc := &processData.MetricCache
+			if mc.Valid &&
+				mc.UnknownChain == processData.UnknownChain &&
+				mc.RawHost == processData.Host &&
+				mc.RawTarget == processData.Target &&
+				mc.RawBaseChain == processData.BaseChainId &&
+				mc.RawChainUUID == processData.ChainUUID &&
+				mc.RawChainID == processData.ChainId {
+				common = commonTupleKey{
+					host:         mc.Host,
+					target:       mc.Target,
+					chainID:      mc.ChainID,
+					chainVersion: mc.ChainVersion,
+				}
+				useCommonCache = true
+			}
 		}
-		bound := m.ForMethod(method)
+		if !useCommonCache {
+			chainID, chainVersion := limiter.normalizeChainLabels(processData)
+			common = limiter.admitCommonTuple(commonTupleKey{
+				host:         limiter.normalizeHost(processData.Host),
+				target:       limiter.normalizeTarget(processData.Target),
+				chainID:      chainID,
+				chainVersion: chainVersion,
+			})
+		}
+		method := jsonrpc.RPCMethod("")
+		if !processData.IsBatch {
+			if useCommonCache && processData.MetricCache.MethodCached && processData.MetricCache.RawMethod == processData.Method {
+				method = processData.MetricCache.Method
+			} else {
+				method = limiter.normalizeMethod(processData.Method)
+			}
+		}
+		mt := limiter.admitMethodTuple(methodTupleKey{
+			commonTupleKey: common,
+			method:         method,
+		})
+		m := metrics.NewCommonLabelMetrics(mt.host, mt.target, mt.chainID, mt.chainVersion)
+		responseDuration := time.Since(processData.Start)
+		bound := m.ForMethod(mt.method)
 
 		// basic request statistics
 		// TotalJRPCRequest = BatchCallsFinished + CallsFinished + CallsFailed
 		bound.IncrTotalJRPCRequest()
 
 		// Record HTTP status code
-		statusCode := c.Response.StatusCode()
-		// If status code is 0 (not set), default to 200
-		if statusCode == 0 {
-			statusCode = 200
-		}
+		statusCode := normalizeHTTPStatusCode(c.Response.StatusCode())
 		bound.IncrHTTPStatusCode(statusCode)
 
 		if processData.IsBatch {
@@ -306,20 +383,34 @@ func updatePostProcessorMetricsHertz() types.ProcessorFuncHertz {
 		}
 
 		if processData.Error != nil {
-			nodeAddr := failureNodeAddr(processData)
+			nodeAddr := limiter.normalizeFailureNodeAddr(processData)
+			var (
+				reason string
+				code   jsonrpc.ErrorCode
+			)
 			if processData.ResponseBody != nil && processData.ResponseBody.Error != nil {
-				reason := classifyFailureReason(
+				reason = classifyFailureReason(
 					processData.ResponseBody.Error.Code,
 					processData.ResponseBody.Error.Message,
 					processData.ResponseBody.Error.Data,
 					processData.Error,
 				)
-				m.IncrCallsFailed(processData.ResponseBody.Error.Code, processData.Method, processData.UpstreamRelated, reason, nodeAddr)
+				code = limiter.normalizeErrorCode(processData.ResponseBody.Error.Code)
 			} else {
 				log.Error("process data error", processData.Error, processData.LogField())
-				reason := classifyFailureReason(jsonrpc.InvalidResponseCode, "", nil, processData.Error)
-				m.IncrCallsFailed(jsonrpc.InvalidResponseCode, processData.Method, processData.UpstreamRelated, reason, nodeAddr)
+				reason = classifyFailureReason(jsonrpc.InvalidResponseCode, "", nil, processData.Error)
+				code = limiter.normalizeErrorCode(jsonrpc.InvalidResponseCode)
 			}
+			failed := limiter.admitFailedTuple(failedTupleKey{
+				commonTupleKey:  mt.commonTupleKey,
+				method:          mt.method,
+				code:            code,
+				upstreamRelated: processData.UpstreamRelated,
+				reason:          reason,
+				nodeAddr:        nodeAddr,
+			})
+			fm := metrics.NewCommonLabelMetrics(failed.host, failed.target, failed.chainID, failed.chainVersion)
+			fm.IncrCallsFailed(failed.code, failed.method, failed.upstreamRelated, failed.reason, failed.nodeAddr)
 		} else {
 			bound.IncrCallsFinished()
 		}

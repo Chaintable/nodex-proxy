@@ -3,6 +3,7 @@ package random
 import (
 	"context"
 	"fmt"
+	"math"
 	"reflect"
 	"sync"
 	"testing"
@@ -170,4 +171,78 @@ func TestRandomConcurrentReadWriteSnapshots(t *testing.T) {
 	}
 
 	wg.Wait()
+}
+
+func TestRemoveDropsLastNodeReference(t *testing.T) {
+	r := New(TempPickNodes, nil)
+	for i, tc := range []struct {
+		role   discovery.NodeType
+		source string
+		pool   map[string][]*lbnode.Node
+	}{
+		{discovery.NodeTypeState, "official", r.stateNodes},
+		{discovery.NodeTypeArchive, "official", r.archiveNodes},
+		{discovery.NodeTypeState, "native", r.nativeNodes},
+	} {
+		n, err := lbnode.New("old", "127.0.0.1", 8545, 1, tc.role, lbnode.WithSource(tc.source))
+		require.NoError(t, err)
+		id := fmt.Sprint(i + 1)
+		require.NoError(t, r.RemoveNode(t.Context(), id, tc.role, n))
+		require.False(t, r.HasChain(id), "removing an unknown node must not discover its chain")
+		require.NoError(t, r.UpsertNode(t.Context(), id, tc.role, n))
+		require.True(t, r.HasChain(id))
+		require.NoError(t, r.RemoveNode(t.Context(), id, tc.role, n))
+		require.True(t, r.HasChain(id), "empty discovered chain should still be known")
+		pool := tc.pool[id]
+		if cap(pool) > 0 {
+			require.Nil(t, pool[:1][0], "removed node generation still referenced by empty pool")
+		}
+	}
+}
+
+func TestNilPickerUsesDefault(t *testing.T) {
+	r := New(nil, nil)
+	require.True(t, r.UsesDefaultPicker())
+	require.False(t, New(TempPickNodes, nil).UsesDefaultPicker())
+	n, err := lbnode.New("node", "127.0.0.1", 8545, 1, discovery.NodeTypeState)
+	require.NoError(t, err)
+	n.SetState(lbnode.StateAvailable)
+	require.NoError(t, r.UpsertNode(t.Context(), "1", n.NodeType, n))
+	got, err := r.GetNode(&types.RequestContext{ChainId: "1"}, "")
+	require.NoError(t, err)
+	require.Same(t, n, got)
+}
+
+func TestRandomGetNodeWeightSumOverflowDoesNotPanic(t *testing.T) {
+	gs := jsonrpc.NewGatewayStrategy()
+	gs.UpdateGateway("1", discovery.Gateway{Weights: []discovery.WeightInfo{
+		{NodeKey: "huge", Weight: math.MaxInt},
+		{NodeKey: "one", Weight: 1},
+	}})
+	r := New(TempPickNodes, gs)
+	for _, key := range []string{"huge", "one"} {
+		node, err := lbnode.New(key, "10.0.0.1", 80, 1, discovery.NodeTypeState)
+		require.NoError(t, err)
+		node.SetState(lbnode.StateAvailable)
+		require.NoError(t, r.UpsertNode(t.Context(), "1", discovery.NodeTypeState, node))
+	}
+	for range 32 {
+		got, err := r.GetNode(&types.RequestContext{ChainId: "1", IsBatch: true}, "")
+		require.NoError(t, err)
+		require.Contains(t, []string{"huge", "one"}, got.Key())
+	}
+
+	// Two math.MaxInt weights must select both nodes roughly evenly without overflow.
+	gs.UpdateGateway("1", discovery.Gateway{Weights: []discovery.WeightInfo{
+		{NodeKey: "huge", Weight: math.MaxInt},
+		{NodeKey: "one", Weight: math.MaxInt},
+	}})
+	seen := map[string]int{}
+	for range 200 {
+		got, err := r.GetNode(&types.RequestContext{ChainId: "1", IsBatch: true}, "")
+		require.NoError(t, err)
+		seen[got.Key()]++
+	}
+	require.Positive(t, seen["huge"])
+	require.Positive(t, seen["one"])
 }

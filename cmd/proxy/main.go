@@ -29,10 +29,11 @@ import (
 )
 
 const (
-	rpcMaxKeepBodySize    = 64 << 10
-	maxUpstreamAttempts   = 3
-	shutdownRequestBuffer = 5 * time.Second
-	maxExitWait           = time.Duration(1<<63 - 1)
+	rpcMaxKeepBodySize         = 64 << 10
+	maxUpstreamAttempts        = 3
+	shutdownRequestBuffer      = 5 * time.Second
+	maxExitWait                = time.Duration(1<<63 - 1)
+	metricsMaxRequestsInFlight = 4
 )
 
 type rpcRequestHandler interface {
@@ -96,14 +97,41 @@ func gracefulExitWait(proxyConfig *types.Config) time.Duration {
 // newMetricsMux serves only /metrics: metric_listen has to stay reachable by
 // the Prometheus scraper, so debugging endpoints live on the admin listener.
 func newMetricsMux() *http.ServeMux {
+	return newMetricsMuxFor(prometheus.DefaultRegisterer, prometheus.DefaultGatherer)
+}
+
+func newMetricsMuxFor(reg prometheus.Registerer, gatherer prometheus.Gatherer) *http.ServeMux {
 	mux := http.NewServeMux()
-	mux.Handle("/metrics", promhttp.InstrumentMetricHandler(
-		prometheus.DefaultRegisterer, promhttp.HandlerFor(
-			prometheus.DefaultGatherer,
-			promhttp.HandlerOpts{MaxRequestsInFlight: 1024},
+	metricsHandler := promhttp.InstrumentMetricHandler(
+		reg, promhttp.HandlerFor(
+			gatherer,
+			promhttp.HandlerOpts{MaxRequestsInFlight: metricsMaxRequestsInFlight},
 		),
-	))
+	)
+	mux.Handle("/metrics", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Connection", "close")
+			w.Header().Set("Allow", "GET, HEAD")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if r.Body != nil && r.Body != http.NoBody {
+			w.Header().Set("Connection", "close")
+			r.Body = http.NoBody
+		}
+		metricsHandler.ServeHTTP(w, r)
+	}))
 	return mux
+}
+
+func newMetricsServer() *http.Server {
+	return &http.Server{
+		Handler:           newMetricsMux(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 }
 
 // flushWriter flushes after every write. The hertz adaptor otherwise holds the
@@ -348,9 +376,7 @@ func main() {
 	go loadBalancer.BackgroundRefreshNode()
 
 	go func() {
-		mServer := http.Server{
-			Handler: newMetricsMux(),
-		}
+		mServer := newMetricsServer()
 		// 启动服务器
 		listener, err := net.Listen("tcp", fmt.Sprintf(":%s", cmdlineAndLoadConfig.MetricListen))
 		if err != nil {

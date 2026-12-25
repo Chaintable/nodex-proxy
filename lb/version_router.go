@@ -66,3 +66,15 @@ func (r *ChainVersionRouter) Resolve(chain string) string {
 	}
 	return target
 }
+
+// An override identifies its base and its specific target even before
+// discovery publishes nodes. Other user-supplied suffixes remain unknown.
+func (r *ChainVersionRouter) hasRoute(base, target string) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	configured, ok := r.overrides[base]
+	r.mu.RUnlock()
+	return ok && (target == base || target == configured)
+}

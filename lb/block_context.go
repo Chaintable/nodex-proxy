@@ -18,6 +18,27 @@ import (
 // ParseBlockContext reads only the argument needed for routing. Request bytes
 // are forwarded unchanged; validating other arguments belongs to the upstream.
 func (lb *LoadBalancer) ParseBlockContext(requestBody []*ejrpc.RequestObject) *types.BlockContext {
+	return parseBlockContextInto(requestBody, nil)
+}
+
+// The pointers in ctx and id refer to fields of the same slot. Reuse only
+// after the selector and any retries have finished reading the context.
+type blockContextSlot struct {
+	ctx    types.BlockContext
+	id     rpc.BlockNumberOrHash
+	number rpc.BlockNumber
+	hash   common.Hash
+}
+
+func (s *blockContextSlot) reset(typ string) *blockContextSlot {
+	if s == nil {
+		s = new(blockContextSlot)
+	}
+	*s = blockContextSlot{ctx: types.BlockContext{Type: ownBlockContextType(typ)}}
+	return s
+}
+
+func parseBlockContextInto(requestBody []*ejrpc.RequestObject, slot *blockContextSlot) *types.BlockContext {
 	for _, req := range requestBody {
 		if req == nil {
 			continue
@@ -35,10 +56,13 @@ func (lb *LoadBalancer) ParseBlockContext(requestBody []*ejrpc.RequestObject) *t
 			continue
 		}
 		if second && count == 1 {
-			blockID := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
-			return &types.BlockContext{BlockId: &blockID, Type: "Contains"}
+			slot = slot.reset("Contains")
+			slot.number = rpc.LatestBlockNumber
+			slot.id.BlockNumber = &slot.number
+			slot.ctx.BlockId = &slot.id
+			return &slot.ctx
 		}
-		ctx, err := decodeBlockContext(raw)
+		ctx, err := decodeBlockContextInto(raw, slot)
 		if err != nil {
 			continue
 		}
@@ -121,7 +145,11 @@ func blockContextArgument(params []byte, second bool) (string, int, error) {
 // directly, using go-ethereum's own string parsing for block_id; every other
 // shape goes through sonic so the result never differs from it.
 func decodeBlockContext(raw string) (*types.BlockContext, error) {
-	if ctx, err, handled := decodeBlockContextFast(raw); handled {
+	return decodeBlockContextInto(raw, nil)
+}
+
+func decodeBlockContextInto(raw string, slot *blockContextSlot) (*types.BlockContext, error) {
+	if ctx, err, handled := decodeBlockContextFast(raw, slot); handled {
 		return ctx, err
 	}
 	var ctx types.BlockContext
@@ -133,7 +161,7 @@ func decodeBlockContext(raw string) (*types.BlockContext, error) {
 	return &ctx, nil
 }
 
-func decodeBlockContextFast(raw string) (ctx *types.BlockContext, err error, handled bool) {
+func decodeBlockContextFast(raw string, slot *blockContextSlot) (ctx *types.BlockContext, err error, handled bool) {
 	if len(raw) == 0 || raw[0] != '{' {
 		return nil, nil, false
 	}
@@ -179,20 +207,19 @@ func decodeBlockContextFast(raw string) (ctx *types.BlockContext, err error, han
 		return nil, nil, false
 	}
 
-	ctx = &types.BlockContext{Type: ownBlockContextType(typ)}
+	slot = slot.reset(typ)
 	if hasBlockID {
-		bnh, err := parseBlockIDString(blockID)
-		if err != nil {
+		if err := slot.parseBlockIDString(blockID); err != nil {
 			return nil, err, true
 		}
-		ctx.BlockId = bnh
+		slot.ctx.BlockId = &slot.id
 	}
-	return ctx, nil, true
+	return &slot.ctx, nil, true
 }
 
 // parseBlockIDString mirrors the string branch of
 // rpc.BlockNumberOrHash.UnmarshalJSON for a plain (escape-free) JSON string.
-func parseBlockIDString(input string) (*rpc.BlockNumberOrHash, error) {
+func (s *blockContextSlot) parseBlockIDString(input string) error {
 	var bn rpc.BlockNumber
 	switch input {
 	case "earliest":
@@ -207,22 +234,24 @@ func parseBlockIDString(input string) (*rpc.BlockNumberOrHash, error) {
 		bn = rpc.SafeBlockNumber
 	default:
 		if len(input) == 66 {
-			var hash common.Hash
-			if err := hash.UnmarshalText([]byte(input)); err != nil {
-				return nil, err
+			if err := s.hash.UnmarshalText([]byte(input)); err != nil {
+				return err
 			}
-			return &rpc.BlockNumberOrHash{BlockHash: &hash}, nil
+			s.id.BlockHash = &s.hash
+			return nil
 		}
 		n, err := hexutil.DecodeUint64(input)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if n > uint64(1<<63-1) {
-			return nil, paramsError("blocknumber too high")
+			return paramsError("blocknumber too high")
 		}
 		bn = rpc.BlockNumber(n)
 	}
-	return &rpc.BlockNumberOrHash{BlockNumber: &bn}, nil
+	s.number = bn
+	s.id.BlockNumber = &s.number
+	return nil
 }
 
 // ownBlockContextType returns typ without retaining the request bytes.

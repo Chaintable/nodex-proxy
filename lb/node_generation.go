@@ -181,3 +181,19 @@ func (n *nodeGenerations) ApplyIfCurrent(id nodeIdentity, gen uint64, apply func
 	apply()
 	return true
 }
+
+// HasChain reports whether any node for chainID has a live generation entry
+// (for example, while its initial health check is still running).
+func (n *nodeGenerations) HasChain(chainID string) bool {
+	if n == nil {
+		return false
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for id := range n.gens {
+		if id.chainId == chainID {
+			return true
+		}
+	}
+	return false
+}

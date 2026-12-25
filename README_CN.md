@@ -156,7 +156,7 @@ proxy_config:
 `report_interval`（默认 `5s`）时写入配置的 Kafka Topic。缺失或空白的 `client-id`
 统一记为 `unknown`。`usage` 是聚合耗时的毫秒数，最小为 `1`。
 `jrpcx_usage_aggregation_keys` 指标记录当前内存中的聚合键数量，包括正在写入 Kafka
-的批次。发送采用 best-effort 语义：优雅退出时会发送最后一批内存数据，但进程崩溃或
+的批次；`jrpcx_usage_rejected_requests_total` 记录 `client-id` 超过 512 字节或单个窗口活跃键达到 65,536 上限时跳过的请求数。发送采用 best-effort 语义：优雅退出时会发送最后一批内存数据，但进程崩溃或
 Kafka 异常时允许丢失。
 
 ```json
@@ -238,7 +238,7 @@ Prometheus 指标暴露在 `http://<host>:8664/metrics`。
 | `jrpcx_rpc_batch_calls_time` | Histogram | 批量请求延迟 |
 | `jrpcx_rpc_http_status_code` | Counter | HTTP 状态码 |
 
-通用标签包括 `host`、`target`、`chain_id` 和 `chain_version`。按方法统计的指标会增加 `method`；`jrpcx_rpc_calls_started` 还会增加 `sourcedapp`；失败指标会增加 `status_code`、`upstream_related` 和 `reason`。
+通用标签包括 `host`、`target`、`chain_id` 和 `chain_version`。`jrpcx_rpc_request_payload_sizes` 和 `jrpcx_rpc_response_payload_sizes` 仅使用通用标签（不含 `method`）。按方法统计的指标会增加 `method`；`jrpcx_rpc_calls_started` 还会增加 `sourcedapp`；失败指标会增加 `status_code`、`upstream_related` 和 `reason`。
 
 ## 主要依赖
 

@@ -28,6 +28,23 @@ type BlockContext struct {
 	Type    string                 `json:"type"`
 }
 
+type CachedMetricLabels struct {
+	Valid        bool
+	MethodCached bool
+	UnknownChain bool
+	RawHost      ProcessorHost
+	RawTarget    ProcessorTarget
+	RawBaseChain string
+	RawChainUUID string
+	RawChainID   string
+	RawMethod    jsonrpc.RPCMethod
+	Host         ProcessorHost
+	Target       ProcessorTarget
+	ChainID      string
+	ChainVersion string
+	Method       jsonrpc.RPCMethod
+}
+
 // RequestContext is the accompanying data in the pre-processing and post-processing processes,
 // and is used to pass the required data during the processing.
 type RequestContext struct {
@@ -59,12 +76,14 @@ type RequestContext struct {
 	BlockContext      *BlockContext             `json:"block_context"`
 	blockContextFn    func() *BlockContext
 	blockContextDone  bool
-	BaseChainId       string `json:"base_chain_id"`
-	ChainUUID         string `json:"chain_uuid"`
-	ChainId           string `json:"chain_id"`
-	TargetNodeAddr    string `json:"target_node_addr"`
-	Archive           bool   `json:"archive"`
-	Native            bool   `json:"native"`
+	BaseChainId       string             `json:"base_chain_id"`
+	ChainUUID         string             `json:"chain_uuid"`
+	ChainId           string             `json:"chain_id"`
+	UnknownChain      bool               `json:"-"`
+	MetricCache       CachedMetricLabels `json:"-"`
+	TargetNodeAddr    string             `json:"target_node_addr"`
+	Archive           bool               `json:"archive"`
+	Native            bool               `json:"native"`
 
 	responseErrorKeyKnown bool
 	responseHasErrorKey   bool

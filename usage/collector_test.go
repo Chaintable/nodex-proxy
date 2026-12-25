@@ -1,12 +1,16 @@
 package usage
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/Chaintable/nodex-proxy/lib/log"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -265,12 +269,14 @@ func TestCollectorReportsAggregationKeyCount(t *testing.T) {
 }
 
 type blockingCloseProducer struct {
-	release chan struct{}
+	release    chan struct{}
+	closeCalls atomic.Int32
 }
 
 func (p *blockingCloseProducer) Write(context.Context, []Record) error { return nil }
 
 func (p *blockingCloseProducer) Close() error {
+	p.closeCalls.Add(1)
 	<-p.release
 	return nil
 }
@@ -283,4 +289,283 @@ func TestCollectorCloseHonorsContext(t *testing.T) {
 
 	require.ErrorIs(t, collector.Close(ctx), context.DeadlineExceeded)
 	close(producer.release)
+	require.NoError(t, collector.Close(context.Background()))
+	require.Equal(t, int32(1), producer.closeCalls.Load(), "producer.Close must be called at most once across retries")
+}
+
+func TestCollectorCloseRetryAfterTimeoutFlushesAndClosesProducer(t *testing.T) {
+	t.Run("timeout while background flush blocks loopDone", func(t *testing.T) {
+		releaseWrite := make(chan struct{})
+		producer := &fakeProducer{
+			writeCall: make(chan struct{}, 2),
+			writeWait: releaseWrite,
+		}
+		collector := newCollector(producer, collectorOptions{
+			interval:       time.Hour,
+			timeout:        time.Second,
+			flushThreshold: 1,
+			now:            time.Now,
+			newID:          func() string { return "id" },
+		})
+
+		// Trigger a background flush that blocks in producer.Write.
+		collector.Record("first", 10*time.Millisecond)
+		select {
+		case <-producer.writeCall:
+		case <-time.After(time.Second):
+			t.Fatal("background flush did not start")
+		}
+		// Queue another record in c.active while flush #1 is blocked.
+		collector.Record("second", 20*time.Millisecond)
+
+		shortCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		require.ErrorIs(t, collector.Close(shortCtx), context.DeadlineExceeded)
+
+		_, closed := producer.snapshot()
+		require.False(t, closed, "producer must not be closed while loop is still running")
+
+		close(releaseWrite)
+		require.NoError(t, collector.Close(context.Background()))
+
+		batches, closed := producer.snapshot()
+		require.True(t, closed)
+		got := map[string]int64{}
+		for _, batch := range batches {
+			for _, rec := range batch {
+				got[rec.ClientID] += rec.Usage
+			}
+		}
+		require.Equal(t, map[string]int64{"first": 10, "second": 20}, got)
+		require.Zero(t, testutil.ToFloat64(aggregationKeys))
+	})
+
+	t.Run("timeout during final Close write does not resend duplicate batch and preserves error", func(t *testing.T) {
+		releaseWrite := make(chan struct{})
+		producer := &fakeProducer{
+			writeWait: releaseWrite,
+		}
+		collector := testCollector(producer, time.Hour)
+		collector.Record("final-client", 35*time.Millisecond)
+
+		shortCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		require.ErrorIs(t, collector.Close(shortCtx), context.DeadlineExceeded)
+
+		_, closed := producer.snapshot()
+		require.False(t, closed, "producer must stay open when Close write timed out")
+
+		close(releaseWrite)
+		err := collector.Close(context.Background())
+		require.ErrorIs(t, err, context.DeadlineExceeded, "sticky final write error must be preserved across Close retries")
+
+		batches, closed := producer.snapshot()
+		require.True(t, closed)
+		require.Len(t, batches, 1, "timed-out final write must not be re-sent with duplicate record IDs")
+		require.Zero(t, testutil.ToFloat64(aggregationKeys))
+	})
+}
+
+func TestCollectorCapsActiveKeysDuringBlockedFlush(t *testing.T) {
+	releaseWrite := make(chan struct{})
+	producer := &fakeProducer{
+		writeCall: make(chan struct{}, 2),
+		writeWait: releaseWrite,
+	}
+	collector := newCollector(producer, collectorOptions{
+		interval:       time.Hour,
+		timeout:        time.Second,
+		flushThreshold: 2,
+		maxActiveKeys:  3,
+		now:            time.Now,
+		newID:          func() string { return "id" },
+	})
+	t.Cleanup(func() {
+		select {
+		case <-releaseWrite:
+		default:
+			close(releaseWrite)
+		}
+		_ = collector.Close(context.Background())
+	})
+
+	droppedRecordsBefore := testutil.ToFloat64(recordsTotal.WithLabelValues("dropped"))
+	rejectedBefore := testutil.ToFloat64(rejectedRequestsTotal.WithLabelValues("active_key_limit"))
+
+	// Trigger flush #1 and block in producer.Write.
+	collector.Record("k1", 10*time.Millisecond)
+	collector.Record("k2", 10*time.Millisecond)
+	select {
+	case <-producer.writeCall:
+	case <-time.After(time.Second):
+		t.Fatal("first flush did not start")
+	}
+
+	// Fill c.active up to maxActiveKeys while flush #1 is blocked.
+	collector.Record("a", 10*time.Millisecond)
+	collector.Record("b", 15*time.Millisecond)
+	collector.Record("c", 20*time.Millisecond)
+
+	// Existing active keys must continue accumulating exact duration at the cap.
+	collector.Record("a", 25*time.Millisecond)
+	collector.Record("b", 35*time.Millisecond)
+
+	// Excess new keys must be dropped without growing c.active past maxActiveKeys.
+	for i := range 5 {
+		collector.Record(fmt.Sprintf("overflow-%d", i), 100*time.Millisecond)
+	}
+
+	collector.mu.Lock()
+	activeLen := len(collector.active)
+	collector.mu.Unlock()
+	require.Equal(t, 3, activeLen)
+	require.Equal(t, float64(5), testutil.ToFloat64(aggregationKeys))
+	require.Equal(t, rejectedBefore+5, testutil.ToFloat64(rejectedRequestsTotal.WithLabelValues("active_key_limit")))
+	require.Equal(t, droppedRecordsBefore, testutil.ToFloat64(recordsTotal.WithLabelValues("dropped")),
+		"pre-aggregation rejections must not distort Kafka records_total")
+
+	// Unblock flush #1 so flush #2 runs and swaps c.active.
+	close(releaseWrite)
+	select {
+	case <-producer.writeCall:
+	case <-time.After(time.Second):
+		t.Fatal("second flush did not run after unblocking")
+	}
+
+	// After the swap, new keys are accepted again normally.
+	collector.Record("after-flush", 42*time.Millisecond)
+	require.NoError(t, collector.Close(context.Background()))
+	require.Zero(t, testutil.ToFloat64(aggregationKeys))
+
+	batches, _ := producer.snapshot()
+	require.Len(t, batches, 3)
+
+	got := map[string]int64{}
+	for _, batch := range batches {
+		for _, rec := range batch {
+			got[rec.ClientID] += rec.Usage
+		}
+	}
+	require.Equal(t, map[string]int64{
+		"k1":          10,
+		"k2":          10,
+		"a":           35,
+		"b":           50,
+		"c":           20,
+		"after-flush": 42,
+	}, got)
+}
+
+func TestCollectorDropsOversizedClientID(t *testing.T) {
+	producer := &fakeProducer{}
+	collector := newCollector(producer, collectorOptions{
+		interval:         time.Hour,
+		timeout:          time.Second,
+		flushThreshold:   100,
+		maxActiveKeys:    100,
+		maxClientIDBytes: 16,
+		now:              time.Now,
+		newID:            func() string { return "id" },
+	})
+	t.Cleanup(func() { _ = collector.Close(context.Background()) })
+
+	droppedRecordsBefore := testutil.ToFloat64(recordsTotal.WithLabelValues("dropped"))
+	rejectedBefore := testutil.ToFloat64(rejectedRequestsTotal.WithLabelValues("oversized_client_id"))
+
+	exact := strings.Repeat("a", 16)
+	paddedExact := "   " + strings.Repeat("b", 16) + "   "
+	oversized := strings.Repeat("c", 17)
+	huge := strings.Repeat("d", 1024)
+
+	collector.Record(exact, 10*time.Millisecond)
+	collector.Record(paddedExact, 20*time.Millisecond)
+	collector.Record("   ", 5*time.Millisecond)
+	collector.Record(oversized, 30*time.Millisecond)
+	collector.Record(huge, 40*time.Millisecond)
+
+	require.Equal(t, rejectedBefore+2, testutil.ToFloat64(rejectedRequestsTotal.WithLabelValues("oversized_client_id")))
+	require.Equal(t, droppedRecordsBefore, testutil.ToFloat64(recordsTotal.WithLabelValues("dropped")),
+		"oversized client ID rejections must not distort Kafka records_total")
+	require.NoError(t, collector.flush(context.Background()))
+
+	batches, _ := producer.snapshot()
+	require.Len(t, batches, 1)
+	got := map[string]int64{}
+	for _, rec := range batches[0] {
+		got[rec.ClientID] = rec.Usage
+	}
+	require.Equal(t, map[string]int64{
+		exact:                   10,
+		strings.Repeat("b", 16): 20,
+		UnknownClientID:         5,
+	}, got)
+}
+
+func TestCollectorDoesNotRetainPaddedKeyBuffers(t *testing.T) {
+	producer := &fakeProducer{}
+	collector := testCollector(producer, time.Hour)
+	t.Cleanup(func() { _ = collector.Close(context.Background()) })
+
+	makePaddedBuf := func(val string) ([]byte, string) {
+		buf := bytes.Repeat([]byte(" "), 1<<20)
+		copy(buf[len(buf)/2:], val)
+		return buf, unsafe.String(unsafe.SliceData(buf), len(buf))
+	}
+
+	unknownBuf, paddedUnknown := makePaddedBuf(UnknownClientID)
+	fooBuf, paddedFoo := makePaddedBuf("foo")
+	barBuf := bytes.Repeat([]byte("x"), 1<<20)
+	copy(barBuf[1024:], "bar")
+	borrowedBar := unsafe.String(&barBuf[1024], 3)
+
+	// 1. Insert padded "unknown" backed by a 1 MiB buffer.
+	collector.Record(paddedUnknown, 10*time.Millisecond)
+
+	// 2. Insert "foo", then update existing "foo" with padded "   foo   " backed by a 1 MiB buffer.
+	collector.Record("foo", 15*time.Millisecond)
+	collector.Record(paddedFoo, 25*time.Millisecond)
+
+	// 3. Insert brand-new untrimmed "bar" sliced from a 1 MiB buffer, then update
+	// existing "bar" via a substring of a second 1 MiB string so SwissTable key
+	// replacement cannot pin the large backing string.
+	collector.Record(borrowedBar, 30*time.Millisecond)
+	bigBar := "bar" + strings.Repeat("x", 1<<20)
+	collector.Record(bigBar[:3], 12*time.Millisecond)
+
+	buffers := [][]byte{unknownBuf, fooBuf, barBuf}
+	bigStart := uintptr(unsafe.Pointer(unsafe.StringData(bigBar)))
+	bigEnd := bigStart + uintptr(len(bigBar))
+
+	collector.mu.Lock()
+	require.Len(t, collector.active, 3)
+	for storedKey := range collector.active {
+		keyPtr := uintptr(unsafe.Pointer(unsafe.StringData(storedKey)))
+		for i, buf := range buffers {
+			start := uintptr(unsafe.Pointer(unsafe.SliceData(buf)))
+			end := start + uintptr(len(buf))
+			require.False(t, keyPtr >= start && keyPtr < end,
+				"stored map key %q must not point into large buffer %d", storedKey, i)
+		}
+		require.False(t, keyPtr >= bigStart && keyPtr < bigEnd,
+			"stored map key %q must not point into bigBar backing string", storedKey)
+	}
+	require.Equal(t, 10*time.Millisecond, *collector.active[UnknownClientID])
+	require.Equal(t, 40*time.Millisecond, *collector.active["foo"])
+	require.Equal(t, 42*time.Millisecond, *collector.active["bar"])
+	collector.mu.Unlock()
+
+	require.NoError(t, collector.flush(context.Background()))
+	batches, _ := producer.snapshot()
+	require.Len(t, batches, 1)
+	foundBar := false
+	for _, rec := range batches[0] {
+		if rec.ClientID == "bar" {
+			foundBar = true
+			recPtr := uintptr(unsafe.Pointer(unsafe.StringData(rec.ClientID)))
+			require.False(t, recPtr >= bigStart && recPtr < bigEnd,
+				"flushed ClientID must not alias the 1 MiB backing string")
+			require.Equal(t, int64(42), rec.Usage)
+		}
+	}
+	require.True(t, foundBar)
 }
