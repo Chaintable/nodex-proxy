@@ -68,7 +68,7 @@ For component boundaries, request lifecycle, dynamic configuration, and operatio
 - `latest` / `pending` block → State nodes
 - Within 64 blocks of head → State nodes
 - More than 64 blocks behind → Archive nodes
-- Explicit native request → Native nodes
+- Upstream returns `-39008` → retried on Native nodes
 
 ## Quick Start
 
@@ -89,7 +89,7 @@ go build -o node-proxy ./cmd/proxy
 
 ```bash
 docker build -t nodex-proxy:latest .
-docker run -p 8663:8663 -p 8664:8664 nodex-proxy:latest -config /path/to/config.yaml
+docker run -p 8663:8663 -p 8664:8664 -v $(pwd)/config.yaml:/app/config.yaml:ro nodex-proxy:latest -config /app/config.yaml
 ```
 
 ### Run
@@ -208,13 +208,13 @@ Nodes and configuration are managed through etcd with the following key structur
 
 | Key Pattern | Description |
 |-------------|-------------|
-| `{prefix}/{chainId}/nodes/{nodeKey}` | State/Archive nodes |
-| `{prefix}/{chainId}/nativeNodes/{nodeKey}` | Native fallback nodes |
-| `{prefix}/{chainId}/lastBlockNumber` | Current chain block height |
-| `{prefix}/{chainId}/gateway` | Gateway config (weights, method routes) |
-| `{prefix}/{chainId}/mirror/{addrKey}` | Mirror targets |
-| `{prefix}/{chainId}/version` | Chain version info |
-| `{prefix}/{chainId}/{version}/nodes/{nodeKey}` | Versioned nodes |
+| `{chainId}/nodes/{nodeKey}` | State/Archive nodes |
+| `{chainId}/nativeNodes/{nodeKey}` | Native fallback nodes |
+| `{chainId}/lastBlockNumber` | Current chain block height |
+| `{chainId}/gateway` | Gateway config (weights, method routes) |
+| `{chainId}/mirror/{addrKey}` | Mirror targets |
+| `{chainId}/version` | Chain version info |
+| `{chainId}/{version}/nodes/{nodeKey}` | Versioned nodes |
 
 The proxy watches for etcd `PUT` and `DELETE` events to dynamically add/remove nodes and update configurations at runtime.
 
@@ -242,8 +242,13 @@ Prometheus metrics are exposed at `http://<host>:8664/metrics`.
 | `jrpcx_rpc_batch_calls_time` | Histogram | Batch request latency |
 | `jrpcx_rpc_http_status_code` | Counter | HTTP status codes |
 | `jrpcx_tls_cert_reload_errors_total` | Counter | Failed reloads of the HTTPS certificate (no labels) |
+| `jrpcx_rpc_health_check_total` | Counter | Node health checks by `status`: `success`, `retry`, `timeout`, `create_failed` |
+| `jrpcx_rpc_health_check_duration_ms` | Histogram | Time a node health check took, including retries (ms) |
+| `jrpcx_rpc_archive_hash_cache_total` | Counter | Archive block-hash cache events: `hit`, `add` |
+| `jrpcx_usage_flush_total` | Counter | Usage batches written to Kafka by `status`: `success`, `failed` |
+| `jrpcx_usage_records_total` | Counter | Usage records by `status`: `sent`, `dropped` |
 
-Common labels include `host`, `target`, `chain_id`, and `chain_version`. Method metrics add `method`; `jrpcx_rpc_calls_started` also adds `sourcedapp`; failures add `status_code`, `upstream_related`, and `reason`.
+Common labels include `host`, `target`, `chain_id`, and `chain_version`. Method metrics add `method`; `jrpcx_rpc_calls_started` also adds `sourcedapp`; failures add `status_code`, `upstream_related`, `reason`, and `node_addr`.
 
 ## Key Dependencies
 

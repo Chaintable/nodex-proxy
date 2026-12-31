@@ -2,7 +2,7 @@
 
 Thank you for your interest in contributing to `nodex-proxy`!
 
-This project is a high-performance blockchain JSON-RPC proxy server designed for load balancing, health checking, rate limiting, and observability. It helps distribute requests across a pool of blockchain nodes, enabling efficient traffic management.
+This project is a high-performance blockchain JSON-RPC proxy server designed for load balancing, health checking, method routing, and observability. It helps distribute requests across a pool of blockchain nodes, enabling efficient traffic management.
 
 We welcome contributions, whether it's improving documentation, fixing bugs, or adding new features. Please ensure your contributions align with the overall goals of this project: improving performance, reliability, and scalability.
 

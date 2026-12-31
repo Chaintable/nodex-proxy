@@ -37,7 +37,13 @@ usage:
 
 proxy_config:
   default_rpc_timeout: 5000  # in milliseconds
-  connection_pool_size: 2000
+  connection_pool_size: 2000  # per upstream node, default 512
+  # Optional, in milliseconds:
+  # rpc_method_timeout_config:     # per-method override of default_rpc_timeout
+  #   eth_getLogs: 10000
+  # conn_max_idle_duration: 90000
+  # conn_max_wait_timeout: 1000
+  # conn_dial_timeout: 3000
   etcd_prefix: ""
   node_health_check_timeout: 5     # in seconds
   node_health_check_max_wait: 300  # in seconds
