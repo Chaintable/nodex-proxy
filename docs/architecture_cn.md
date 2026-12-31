@@ -92,14 +92,20 @@ getLatestBlock rewrite
 request mirror
 ```
 
+单个 `getLatestBlock` 请求会改写为 `getBlockByHeight`，参数是 etcd 中的链高度。高度未知时返回 `-32602`。batch 中的 `getLatestBlock` 原样转发。
+
 5. selector 根据请求区块上下文选择候选节点池：
 
 | 请求上下文 | 优先节点池 |
 |------------|------------|
-| `latest` 或 `pending` 区块 | State 节点 |
+| `latest` 或 `pending` 区块，或没有 `Equals` 类型的区块上下文 | State 节点 |
 | 明确区块且距离已知链头 64 块以内 | State 节点 |
-| 明确区块且落后已知链头超过 64 块 | Archive 节点 |
+| 明确区块且落后已知链头超过 64 块，或 `earliest` / `safe` / `finalized` | Archive 节点 |
+| 明确区块但链头未知 | Archive 节点 |
+| 区块 hash（`Equals`） | State 节点；hash 在归档哈希缓存中时为 Archive 节点 |
 | Contains 类型区块上下文 | State 节点 |
+| 请求头 `x-nodex-node-type: archive` | Archive 节点 |
+| Archive retry | Archive 节点 |
 | Native retry | Native 节点 |
 
 如果被选中的 state/archive 节点池为空，二者会互相兜底。每个节点池在存在可用节点时优先使用可用节点。
@@ -113,7 +119,7 @@ request mirror
 | `StateBlockNotFound` (`-39006`) | Archive 节点 | 仅当第一次请求不是 archive 请求时触发。 |
 | `CosmosPrecompile` (`-39008`) | Native 节点 | Native retry 会把上游 path 改为 `/`。 |
 
-非 batch 且按区块 hash 指定（`"type":"Equals"`）的请求，若 state 返回 `-39006`、archive 重试成功（HTTP 200 且无 `-39006`/`-39007`），该 hash 会记入按链区分的有界缓存（[otter](https://github.com/maypok86/otter)，W-TinyLFU 淘汰；`archive_hash_cache_size`，默认 `1024`，负数关闭）。之后同链同 hash 的非 batch `Equals` 请求直接发往 archive，跳过 state。命中和写入由 `archive_hash_cache_total{chain_id,event}` 统计。
+非 batch 且按区块 hash 指定（`"type":"Equals"`）的请求，若 state 返回 `-39006`、archive 重试成功（HTTP 200 且无 `-39006`/`-39007`），该 hash 会记入按链区分的有界缓存（[otter](https://github.com/maypok86/otter)，W-TinyLFU 淘汰；`archive_hash_cache_size`，默认 `1024`，负数关闭）。之后同链同 hash 的非 batch `Equals` 请求直接发往 archive，跳过 state。命中和写入由 `jrpcx_rpc_archive_hash_cache_total{chain_id,event}` 统计。
 
 9. 后处理器按如下顺序运行：
 
@@ -155,18 +161,20 @@ discoverer 读取并监听配置的 prefix。以下 key 后缀会被解释成运
 
 ## 控制面
 
-管理接口注册在管理服务（`admin_listen`）上，不在 JSON-RPC 端口上。主要分组如下：
+管理接口注册在管理服务（`admin_listen`）上，不在 JSON-RPC 端口上。接口如下：
 
-| 接口组 | 作用 |
-|--------|------|
-| `/getChains`, `/:chainId/getAllNodes`, `/:chainId/debug_chooseOneNode` | 查看已知链、节点和选择行为。 |
-| `/:chainId/addNode`, `/:chainId/updateNode/:nodeKey`, `/:chainId/deleteNode/:nodeKey` | 将节点变更持久化到 etcd。 |
-| `/:chainId/addLocalNode`, `/:chainId/deleteLocalNode/:nodeKey` | 只修改内存中的节点状态，不持久化到 etcd。 |
-| `/:chainId/setWeight`, `/:chainId/getWeight`, `/:chainId/deleteWeight` | 管理 gateway 权重。 |
-| `/:chainId/addMethodRoute`, `/:chainId/removeMethodRoute`, `/:chainId/deleteMethodRoute/:method` | 管理方法级 include/exclude 路由。 |
-| `/:chainId/addMirror`, `/:chainId/deleteMirror`, `/:chainId/deleteAllMirrors` | 通过 etcd 持久化 mirror target。 |
-| `/:chainId/addLocalMirror`, `/:chainId/deleteLocalMirror`, `/:chainId/deleteAllLocalMirrors` | 只修改内存中的 mirror target。 |
-| `/:chainId/writers/*` | 管理 writer leader 状态。 |
+| 接口 | 作用 |
+|------|------|
+| `GET /getChains`, `GET /:chainId/getAllNodes`, `GET /:chainId/debug_chooseOneNode` | 查看已知链、节点和选择行为。 |
+| `POST /:chainId/addNode`, `PUT /:chainId/updateNode/:nodeKey`, `DELETE /:chainId/deleteNode/:nodeKey` | 将节点变更持久化到 etcd。更新和删除只接受 `source` 为 `manual` 的节点。 |
+| `POST /:chainId/addLocalNode`, `DELETE /:chainId/deleteLocalNode/:nodeKey` | 只修改内存中的节点状态，不持久化到 etcd。 |
+| `POST /:chainId/setWeight`, `GET /:chainId/getWeight`, `DELETE /:chainId/deleteWeight` | 管理 gateway 权重。 |
+| `POST /:chainId/addMethodRoute`, `POST /:chainId/removeMethodRoute`, `DELETE /:chainId/deleteMethodRoute/:method` | 管理方法级 include/exclude 路由。 |
+| `GET /:chainId/getAllMethodRoutes`, `GET /:chainId/getMethodRoute/:method` | 从 etcd 读取方法路由。 |
+| `POST /:chainId/addMirror`, `DELETE /:chainId/deleteMirror`, `DELETE /:chainId/deleteAllMirrors` | 通过 etcd 持久化 mirror target。 |
+| `POST /:chainId/addLocalMirror`, `DELETE /:chainId/deleteLocalMirror`, `DELETE /:chainId/deleteAllLocalMirrors` | 只修改内存中的 mirror target。 |
+| `GET /:chainId/getMirrors`, `GET /getAllMirrors` | 读取内存中的 mirror target。 |
+| `GET /:chainId/writers`, `GET /:chainId/writers/leader`, `POST /:chainId/writers/switchLeader` | 列出 writer，查看和切换被指派的 leader。 |
 | `/debug/pprof/*` | Go runtime profile。 |
 
 这些接口可以修改路由状态且没有认证，因此 `admin_listen` 默认只监听本地回环。写入 etcd 的接口会同步到所有实例，port-forward 到任意一个 pod 即可；`Local` 系列接口和 pprof 只作用于当前连接的 pod。
@@ -175,7 +183,7 @@ discoverer 读取并监听配置的 prefix。以下 key 后缀会被解释成运
 
 metrics 暴露在 `http://<host>:<metric_listen>/metrics`。
 
-通用指标标签为 `host`、`target`、`chain_id` 和 `chain_version`。按方法统计的指标增加 `method`；`jrpcx_rpc_calls_started` 增加 `sourcedapp`；失败指标增加 `status_code`、`upstream_related` 和 `reason`。
+通用指标标签为 `host`、`target`、`chain_id` 和 `chain_version`。按方法统计的指标增加 `method`；`jrpcx_rpc_calls_started` 增加 `sourcedapp`；失败指标增加 `status_code`、`upstream_related`、`reason` 和 `node_addr`。
 
 请求日志使用 `RequestContext`，包括 `x-dbk-biz`、`x-dbk-source-host`、`x-dbk-source`、`x-dbk-env`、`x-dbk-server-version` 等来源 header。
 
@@ -197,7 +205,7 @@ proxy_config:
 
 - 新发现节点只有健康检查通过后才会加入节点池。
 - 健康检查按配置间隔重试，直到 `node_health_check_max_wait`。
-- 没有可用节点时返回 JSON-RPC bad gateway 风格响应。
+- 没有可用节点时返回 HTTP `200`，JSON-RPC 错误码 `-32603`。
 - 上游 HTTP `502` 和 `504` 会转换成 JSON-RPC error response，并被指标统计。
 - 上游请求本身失败时：读超时（RPC 超时内没有收到完整响应）返回 `504`，错误码 `-41002`；连不上节点（建连失败、连接被关闭、连接池耗尽）返回 `502`，错误码 `-32603`。两种情况都不重试。
 - request mirror 是异步行为，不影响主请求响应。

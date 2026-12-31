@@ -369,8 +369,8 @@ spec:
             periodSeconds: 15
           readinessProbe:
             httpGet:
-              path: /metrics
-              port: metrics
+              path: /status
+              port: rpc
             initialDelaySeconds: 5
             periodSeconds: 10
           volumeMounts:
@@ -498,16 +498,21 @@ For Kubernetes, the Deployment template includes Prometheus annotations for auto
 | `jrpcx_rpc_batch_calls_finished` | Counter | Batch request count |
 | `jrpcx_rpc_batch_calls_time` | Histogram | Batch request latency |
 | `jrpcx_rpc_http_status_code` | Counter | HTTP status codes |
+| `jrpcx_rpc_health_check_total` | Counter | Node health checks by `status`: `success`, `retry`, `timeout`, `create_failed` |
+| `jrpcx_rpc_health_check_duration_ms` | Histogram | Time a node health check took, including retries (ms) |
+| `jrpcx_rpc_archive_hash_cache_total` | Counter | Archive block-hash cache events: `hit`, `add` |
+| `jrpcx_usage_flush_total` | Counter | Usage batches written to Kafka by `status`: `success`, `failed` |
+| `jrpcx_usage_records_total` | Counter | Usage records by `status`: `sent`, `dropped` |
 | `jrpcx_tls_cert_reload_errors_total` | Counter | Failed reloads of the HTTPS certificate (no labels) |
 
-Common labels: `host`, `target`, `chain_id`, `chain_version`. Method metrics add `method`; `jrpcx_rpc_calls_started` also adds `sourcedapp`; failures add `status_code`, `upstream_related`, and `reason`.
+Common labels: `host`, `target`, `chain_id`, `chain_version`. Method metrics add `method`; `jrpcx_rpc_calls_started` also adds `sourcedapp`; failures add `status_code`, `upstream_related`, `reason`, and `node_addr`.
 
 ### Grafana
 
 Import the Prometheus data source and create dashboards using the metrics above. Recommended panels:
 
 - **RPC QPS**: `rate(jrpcx_rpc_calls_finished[5m])`
-- **Error Rate**: `rate(jrpcx_rpc_calls_failed[5m]) / rate(jrpcx_rpc_calls_finished[5m])`
+- **Error Rate**: `sum(rate(jrpcx_rpc_calls_failed[5m])) / (sum(rate(jrpcx_rpc_calls_finished[5m])) + sum(rate(jrpcx_rpc_calls_failed[5m])))`
 - **P99 Latency**: `histogram_quantile(0.99, rate(jrpcx_rpc_calls_time_bucket[5m]))`
 
 ## etcd Service Discovery
@@ -516,31 +521,29 @@ nodex-proxy uses etcd to dynamically discover blockchain nodes and configuration
 
 ### Key Structure
 
-All keys use the configured `etcd_prefix`:
-
 | Key Pattern | Description |
 |-------------|-------------|
-| `{prefix}/{chainId}/nodes/{nodeKey}` | State/Archive nodes |
-| `{prefix}/{chainId}/nativeNodes/{nodeKey}` | Native fallback nodes |
-| `{prefix}/{chainId}/lastBlockNumber` | Current chain block height |
-| `{prefix}/{chainId}/gateway` | Gateway config (weights, method routes) |
-| `{prefix}/{chainId}/mirror/{addrKey}` | Mirror targets |
-| `{prefix}/{chainId}/version` | Chain version info |
-| `{prefix}/{chainId}/{version}/nodes/{nodeKey}` | Versioned nodes |
+| `{chainId}/nodes/{nodeKey}` | State/Archive nodes |
+| `{chainId}/nativeNodes/{nodeKey}` | Native fallback nodes |
+| `{chainId}/lastBlockNumber` | Current chain block height |
+| `{chainId}/gateway` | Gateway config (weights, method routes) |
+| `{chainId}/mirror/{addrKey}` | Mirror targets |
+| `{chainId}/version` | Chain version info |
+| `{chainId}/{version}/nodes/{nodeKey}` | Versioned nodes |
 
 ### Register a Node
 
 Use `etcdctl` to register a node:
 
 ```bash
-# Register a state node for chain 1
-etcdctl put "/myprefix/1/nodes/node1" '{"url":"http://geth-node1:8545","weight":100}'
+# Register a state node for chain 1 (nodeType: 1 state, 2 archive)
+etcdctl put "1/nodes/node1" '{"address":"geth-node1","port":8545,"nodeType":1,"stateType":1,"weight":100,"source":"manual"}'
 
 # Register a native fallback node
-etcdctl put "/myprefix/1/nativeNodes/native1" '{"url":"http://native-node1:8545"}'
+etcdctl put "1/nativeNodes/native1" '{"address":"native-node1","port":8545,"stateType":1,"weight":100}'
 
-# Set current block height
-etcdctl put "/myprefix/1/lastBlockNumber" "20000000"
+# Set current block height (hex)
+etcdctl put "1/lastBlockNumber" '{"latestBlockNumber":"0x1312d00"}'
 ```
 
 ### Node Health Check
@@ -548,7 +551,7 @@ etcdctl put "/myprefix/1/lastBlockNumber" "20000000"
 When a new node is discovered via etcd:
 
 1. An `eth_blockNumber` RPC call is sent to verify the node is reachable
-2. On failure, retries every 5 seconds (configurable via `node_health_check_timeout`)
+2. On failure, retries every 5 seconds; the timeout of one check is configurable via `node_health_check_timeout`
 3. Max wait time: 300 seconds (configurable via `node_health_check_max_wait`)
 4. Only after a successful health check is the node added to the load balancer pool
 
@@ -568,7 +571,7 @@ For high-traffic deployments, increase this value. Monitor connection-related er
 ```yaml
 proxy_config:
   default_rpc_timeout: 5000       # Default timeout for RPC calls (ms)
-  node_health_check_timeout: 5    # Health check retry interval (seconds)
+  node_health_check_timeout: 5    # Timeout of one health check (seconds)
   node_health_check_max_wait: 300 # Max wait for node to become healthy (seconds)
 ```
 

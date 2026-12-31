@@ -366,8 +366,8 @@ spec:
             periodSeconds: 15
           readinessProbe:
             httpGet:
-              path: /metrics
-              port: metrics
+              path: /status
+              port: rpc
             initialDelaySeconds: 5
             periodSeconds: 10
           volumeMounts:
@@ -495,16 +495,21 @@ scrape_configs:
 | `jrpcx_rpc_batch_calls_finished` | Counter | 批量请求数 |
 | `jrpcx_rpc_batch_calls_time` | Histogram | 批量请求延迟 |
 | `jrpcx_rpc_http_status_code` | Counter | HTTP 状态码 |
+| `jrpcx_rpc_health_check_total` | Counter | 节点健康检查次数，按 `status` 区分：`success`、`retry`、`timeout`、`create_failed` |
+| `jrpcx_rpc_health_check_duration_ms` | Histogram | 节点健康检查耗时，包含重试（毫秒） |
+| `jrpcx_rpc_archive_hash_cache_total` | Counter | 归档区块哈希缓存事件：`hit`、`add` |
+| `jrpcx_usage_flush_total` | Counter | 写入 Kafka 的用量批次数，按 `status` 区分：`success`、`failed` |
+| `jrpcx_usage_records_total` | Counter | 用量记录数，按 `status` 区分：`sent`、`dropped` |
 | `jrpcx_tls_cert_reload_errors_total` | Counter | HTTPS 证书重新读取失败次数（无标签） |
 
-通用标签：`host`、`target`、`chain_id`、`chain_version`。按方法统计的指标会增加 `method`；`jrpcx_rpc_calls_started` 还会增加 `sourcedapp`；失败指标会增加 `status_code`、`upstream_related` 和 `reason`。
+通用标签：`host`、`target`、`chain_id`、`chain_version`。按方法统计的指标会增加 `method`；`jrpcx_rpc_calls_started` 还会增加 `sourcedapp`；失败指标会增加 `status_code`、`upstream_related`、`reason` 和 `node_addr`。
 
 ### Grafana
 
 导入 Prometheus 数据源并使用上述指标创建仪表板。推荐面板：
 
 - **RPC QPS**：`rate(jrpcx_rpc_calls_finished[5m])`
-- **错误率**：`rate(jrpcx_rpc_calls_failed[5m]) / rate(jrpcx_rpc_calls_finished[5m])`
+- **错误率**：`sum(rate(jrpcx_rpc_calls_failed[5m])) / (sum(rate(jrpcx_rpc_calls_finished[5m])) + sum(rate(jrpcx_rpc_calls_failed[5m])))`
 - **P99 延迟**：`histogram_quantile(0.99, rate(jrpcx_rpc_calls_time_bucket[5m]))`
 
 ## etcd 服务发现
@@ -513,31 +518,29 @@ nodex-proxy 使用 etcd 动态发现区块链节点和配置。代理监听 `PUT
 
 ### Key 结构
 
-所有 Key 使用配置的 `etcd_prefix` 作为前缀：
-
 | Key 模式 | 说明 |
 |----------|------|
-| `{prefix}/{chainId}/nodes/{nodeKey}` | 状态/归档节点 |
-| `{prefix}/{chainId}/nativeNodes/{nodeKey}` | 原生回退节点 |
-| `{prefix}/{chainId}/lastBlockNumber` | 当前链区块高度 |
-| `{prefix}/{chainId}/gateway` | 网关配置（权重、方法路由） |
-| `{prefix}/{chainId}/mirror/{addrKey}` | 镜像目标 |
-| `{prefix}/{chainId}/version` | 链版本信息 |
-| `{prefix}/{chainId}/{version}/nodes/{nodeKey}` | 版本化节点 |
+| `{chainId}/nodes/{nodeKey}` | 状态/归档节点 |
+| `{chainId}/nativeNodes/{nodeKey}` | 原生回退节点 |
+| `{chainId}/lastBlockNumber` | 当前链区块高度 |
+| `{chainId}/gateway` | 网关配置（权重、方法路由） |
+| `{chainId}/mirror/{addrKey}` | 镜像目标 |
+| `{chainId}/version` | 链版本信息 |
+| `{chainId}/{version}/nodes/{nodeKey}` | 版本化节点 |
 
 ### 注册节点
 
 使用 `etcdctl` 注册节点：
 
 ```bash
-# 为链 1 注册一个状态节点
-etcdctl put "/myprefix/1/nodes/node1" '{"url":"http://geth-node1:8545","weight":100}'
+# 为链 1 注册一个状态节点（nodeType：1 状态节点，2 归档节点）
+etcdctl put "1/nodes/node1" '{"address":"geth-node1","port":8545,"nodeType":1,"stateType":1,"weight":100,"source":"manual"}'
 
 # 注册一个原生回退节点
-etcdctl put "/myprefix/1/nativeNodes/native1" '{"url":"http://native-node1:8545"}'
+etcdctl put "1/nativeNodes/native1" '{"address":"native-node1","port":8545,"stateType":1,"weight":100}'
 
-# 设置当前区块高度
-etcdctl put "/myprefix/1/lastBlockNumber" "20000000"
+# 设置当前区块高度（十六进制）
+etcdctl put "1/lastBlockNumber" '{"latestBlockNumber":"0x1312d00"}'
 ```
 
 ### 节点健康检查
@@ -545,7 +548,7 @@ etcdctl put "/myprefix/1/lastBlockNumber" "20000000"
 当通过 etcd 发现新节点时：
 
 1. 发送 `eth_blockNumber` RPC 调用验证节点可达性
-2. 失败时每 5 秒重试（通过 `node_health_check_timeout` 配置）
+2. 失败时每 5 秒重试，单次检查的超时通过 `node_health_check_timeout` 配置
 3. 最大等待时间：300 秒（通过 `node_health_check_max_wait` 配置）
 4. 只有健康检查通过后，节点才会被加入负载均衡池
 
@@ -565,7 +568,7 @@ proxy_config:
 ```yaml
 proxy_config:
   default_rpc_timeout: 5000       # RPC 调用默认超时（毫秒）
-  node_health_check_timeout: 5    # 健康检查重试间隔（秒）
+  node_health_check_timeout: 5    # 单次健康检查超时（秒）
   node_health_check_max_wait: 300 # 节点健康等待最大时间（秒）
 ```
 

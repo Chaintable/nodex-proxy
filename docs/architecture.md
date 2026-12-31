@@ -92,14 +92,20 @@ getLatestBlock rewrite
 request mirror
 ```
 
+A single `getLatestBlock` request is rewritten to `getBlockByHeight` with the chain height from etcd. If the height is not known yet, the proxy answers `-32602`. `getLatestBlock` inside a batch is forwarded unchanged.
+
 5. The selector chooses candidate nodes by request block context:
 
 | Request context | Preferred node pool |
 |-----------------|---------------------|
-| `latest` or `pending` block | State nodes |
+| `latest` or `pending` block, or no `Equals` block context | State nodes |
 | Explicit block within 64 blocks of known head | State nodes |
-| Explicit block older than 64 blocks behind known head | Archive nodes |
+| Explicit block more than 64 blocks behind known head, or `earliest` / `safe` / `finalized` | Archive nodes |
+| Explicit block when the head is unknown | Archive nodes |
+| Block hash (`Equals`) | State nodes, or archive nodes when the hash is in the archive hash cache |
 | Contains-style block context | State nodes |
+| Header `x-nodex-node-type: archive` | Archive nodes |
+| Archive retry | Archive nodes |
 | Native retry | Native nodes |
 
 If a selected pool is empty, state and archive pools fall back to each other. Each pool prefers available nodes when any are available.
@@ -113,7 +119,7 @@ If a selected pool is empty, state and archive pools fall back to each other. Ea
 | `StateBlockNotFound` (`-39006`) | Archive node | Only when the first attempt was not already archive. |
 | `CosmosPrecompile` (`-39008`) | Native node | Native retry changes the upstream path to `/`. |
 
-When a non-batch request pinned to a block hash (`"type":"Equals"`) gets `-39006` from state and the archive retry serves it (HTTP 200, no `-39006`/`-39007`), the hash is remembered in a per-chain bounded cache ([otter](https://github.com/maypok86/otter), W-TinyLFU eviction; `archive_hash_cache_size`, default `1024`, negative disables). Later non-batch `Equals` requests with that hash on the same chain go straight to archive, skipping the state attempt. Hits and inserts are counted by `archive_hash_cache_total{chain_id,event}`.
+When a non-batch request pinned to a block hash (`"type":"Equals"`) gets `-39006` from state and the archive retry serves it (HTTP 200, no `-39006`/`-39007`), the hash is remembered in a per-chain bounded cache ([otter](https://github.com/maypok86/otter), W-TinyLFU eviction; `archive_hash_cache_size`, default `1024`, negative disables). Later non-batch `Equals` requests with that hash on the same chain go straight to archive, skipping the state attempt. Hits and inserts are counted by `jrpcx_rpc_archive_hash_cache_total{chain_id,event}`.
 
 9. Post-processors run in order:
 
@@ -155,18 +161,20 @@ Node values contain:
 
 ## Control Plane
 
-Management endpoints are registered on the admin server (`admin_listen`), not on the JSON-RPC listener. The most important groups are:
+Management endpoints are registered on the admin server (`admin_listen`), not on the JSON-RPC listener. The endpoints are:
 
-| Endpoint group | Purpose |
-|----------------|---------|
-| `/getChains`, `/:chainId/getAllNodes`, `/:chainId/debug_chooseOneNode` | Inspect known chains, nodes, and selection behavior. |
-| `/:chainId/addNode`, `/:chainId/updateNode/:nodeKey`, `/:chainId/deleteNode/:nodeKey` | Persist node changes to etcd. |
-| `/:chainId/addLocalNode`, `/:chainId/deleteLocalNode/:nodeKey` | Change in-memory node state without persisting to etcd. |
-| `/:chainId/setWeight`, `/:chainId/getWeight`, `/:chainId/deleteWeight` | Manage gateway weights. |
-| `/:chainId/addMethodRoute`, `/:chainId/removeMethodRoute`, `/:chainId/deleteMethodRoute/:method` | Manage method-specific include/exclude routing. |
-| `/:chainId/addMirror`, `/:chainId/deleteMirror`, `/:chainId/deleteAllMirrors` | Persist mirror targets through etcd. |
-| `/:chainId/addLocalMirror`, `/:chainId/deleteLocalMirror`, `/:chainId/deleteAllLocalMirrors` | Change in-memory mirror targets only. |
-| `/:chainId/writers/*` | Manage writer leader state. |
+| Endpoint | Purpose |
+|----------|---------|
+| `GET /getChains`, `GET /:chainId/getAllNodes`, `GET /:chainId/debug_chooseOneNode` | Inspect known chains, nodes, and selection behavior. |
+| `POST /:chainId/addNode`, `PUT /:chainId/updateNode/:nodeKey`, `DELETE /:chainId/deleteNode/:nodeKey` | Persist node changes to etcd. Update and delete accept only nodes whose `source` is `manual`. |
+| `POST /:chainId/addLocalNode`, `DELETE /:chainId/deleteLocalNode/:nodeKey` | Change in-memory node state without persisting to etcd. |
+| `POST /:chainId/setWeight`, `GET /:chainId/getWeight`, `DELETE /:chainId/deleteWeight` | Manage gateway weights. |
+| `POST /:chainId/addMethodRoute`, `POST /:chainId/removeMethodRoute`, `DELETE /:chainId/deleteMethodRoute/:method` | Manage method-specific include/exclude routing. |
+| `GET /:chainId/getAllMethodRoutes`, `GET /:chainId/getMethodRoute/:method` | Read method routes from etcd. |
+| `POST /:chainId/addMirror`, `DELETE /:chainId/deleteMirror`, `DELETE /:chainId/deleteAllMirrors` | Persist mirror targets through etcd. |
+| `POST /:chainId/addLocalMirror`, `DELETE /:chainId/deleteLocalMirror`, `DELETE /:chainId/deleteAllLocalMirrors` | Change in-memory mirror targets only. |
+| `GET /:chainId/getMirrors`, `GET /getAllMirrors` | Read in-memory mirror targets. |
+| `GET /:chainId/writers`, `GET /:chainId/writers/leader`, `POST /:chainId/writers/switchLeader` | List writers, read the assigned leader, and switch it. |
 | `/debug/pprof/*` | Go runtime profiles. |
 
 These endpoints mutate routing state and have no authentication, so `admin_listen` binds loopback by default. Endpoints that persist to etcd reach every instance, so port-forwarding to any pod is enough; the `Local` endpoints and pprof only affect the pod you are connected to.
@@ -175,7 +183,7 @@ These endpoints mutate routing state and have no authentication, so `admin_liste
 
 Metrics are exposed at `http://<host>:<metric_listen>/metrics`.
 
-Common metric labels are `host`, `target`, `chain_id`, and `chain_version`. Method metrics add `method`; `jrpcx_rpc_calls_started` adds `sourcedapp`; failed call metrics add `status_code`, `upstream_related`, and `reason`.
+Common metric labels are `host`, `target`, `chain_id`, and `chain_version`. Method metrics add `method`; `jrpcx_rpc_calls_started` adds `sourcedapp`; failed call metrics add `status_code`, `upstream_related`, `reason`, and `node_addr`.
 
 Request logs use the request context, including source headers such as `x-dbk-biz`, `x-dbk-source-host`, `x-dbk-source`, `x-dbk-env`, and `x-dbk-server-version`.
 
@@ -197,7 +205,7 @@ proxy_config:
 
 - A newly discovered node is not added to the pool until health check succeeds.
 - Health checks retry on a configured interval until `node_health_check_max_wait`.
-- No available node returns a JSON-RPC bad gateway style response.
+- No available node returns HTTP `200` with JSON-RPC error code `-32603`.
 - Upstream HTTP `502` and `504` responses are converted into JSON-RPC error responses and counted by metrics.
 - When the upstream request itself fails, a read timeout (no complete response within the RPC timeout) answers `504` with error code `-41002`; failing to reach the node (dial error, closed connection, exhausted connection pool) answers `502` with `-32603`. Neither case is retried.
 - Request mirroring is asynchronous and does not affect the primary response.

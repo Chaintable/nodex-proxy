@@ -67,7 +67,7 @@
 - `latest` / `pending` 区块 → 状态节点
 - 距离最新区块 64 块以内 → 状态节点
 - 落后最新区块超过 64 块 → 归档节点
-- 显式原生请求 → 原生节点
+- 上游返回 `-39008` → 在原生节点上重试
 
 ## 快速开始
 
@@ -88,7 +88,7 @@ go build -o node-proxy ./cmd/proxy
 
 ```bash
 docker build -t nodex-proxy:latest .
-docker run -p 8663:8663 -p 8664:8664 nodex-proxy:latest -config /path/to/config.yaml
+docker run -p 8663:8663 -p 8664:8664 -v $(pwd)/config.yaml:/app/config.yaml:ro nodex-proxy:latest -config /app/config.yaml
 ```
 
 ### 运行
@@ -204,13 +204,13 @@ proxy_config:
 
 | 键模式 | 说明 |
 |--------|------|
-| `{prefix}/{chainId}/nodes/{nodeKey}` | 状态/归档节点 |
-| `{prefix}/{chainId}/nativeNodes/{nodeKey}` | 原生回退节点 |
-| `{prefix}/{chainId}/lastBlockNumber` | 当前链区块高度 |
-| `{prefix}/{chainId}/gateway` | 网关配置（权重、方法路由） |
-| `{prefix}/{chainId}/mirror/{addrKey}` | 镜像目标 |
-| `{prefix}/{chainId}/version` | 链版本信息 |
-| `{prefix}/{chainId}/{version}/nodes/{nodeKey}` | 版本化节点 |
+| `{chainId}/nodes/{nodeKey}` | 状态/归档节点 |
+| `{chainId}/nativeNodes/{nodeKey}` | 原生回退节点 |
+| `{chainId}/lastBlockNumber` | 当前链区块高度 |
+| `{chainId}/gateway` | 网关配置（权重、方法路由） |
+| `{chainId}/mirror/{addrKey}` | 镜像目标 |
+| `{chainId}/version` | 链版本信息 |
+| `{chainId}/{version}/nodes/{nodeKey}` | 版本化节点 |
 
 代理通过监听 etcd 的 `PUT` 和 `DELETE` 事件来动态添加/移除节点并在运行时更新配置。
 
@@ -237,8 +237,13 @@ Prometheus 指标暴露在 `http://<host>:8664/metrics`。
 | `jrpcx_rpc_batch_calls_finished` | Counter | 批量请求数 |
 | `jrpcx_rpc_batch_calls_time` | Histogram | 批量请求延迟 |
 | `jrpcx_rpc_http_status_code` | Counter | HTTP 状态码 |
+| `jrpcx_rpc_health_check_total` | Counter | 节点健康检查次数，按 `status` 区分：`success`、`retry`、`timeout`、`create_failed` |
+| `jrpcx_rpc_health_check_duration_ms` | Histogram | 节点健康检查耗时，包含重试（毫秒） |
+| `jrpcx_rpc_archive_hash_cache_total` | Counter | 归档区块哈希缓存事件：`hit`、`add` |
+| `jrpcx_usage_flush_total` | Counter | 写入 Kafka 的用量批次数，按 `status` 区分：`success`、`failed` |
+| `jrpcx_usage_records_total` | Counter | 用量记录数，按 `status` 区分：`sent`、`dropped` |
 
-通用标签包括 `host`、`target`、`chain_id` 和 `chain_version`。按方法统计的指标会增加 `method`；`jrpcx_rpc_calls_started` 还会增加 `sourcedapp`；失败指标会增加 `status_code`、`upstream_related` 和 `reason`。
+通用标签包括 `host`、`target`、`chain_id` 和 `chain_version`。按方法统计的指标会增加 `method`；`jrpcx_rpc_calls_started` 还会增加 `sourcedapp`；失败指标会增加 `status_code`、`upstream_related`、`reason` 和 `node_addr`。
 
 ## 主要依赖
 
